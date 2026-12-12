@@ -1,0 +1,78 @@
+# OpenMedia — Audit & Forward Roadmap
+
+Audit basis: v3.0.0 codebase (December 2026), verified by running the test suite (9 tests, passing), live HTTP probes against isolated instances, instance-provider probing, and source inspection of `server.py` (318 lines), `app.js` (~165 dense lines / 60 KB), `index.html`, `styles.css`, `sw.js`, `manifest.webmanifest`. Companion documents: `docs/MARKET-AUDIT.md` (Nov 2026 market analysis, now a snapshot), `README.md`.
+
+## 1. What OpenMedia is today (v3.0.0 → v3.1.0)
+
+A local-first, API-optional Browser Hub: Python stdlib server (SQLite WAL, encrypted credential vault, 10-minute server cache) + single-page frontend, serving local files, pasted provider links (embeds), an in-app browser for 18 providers, and structured API discovery (YouTube/Piped, Vimeo, Dailymotion, PeerTube, Internet Archive, media.ccc.de). Library state (items, queue, history, progress, preferences incl. playlists/subscriptions/bookmarks/reminders) persists server-side; local files never leave the device. Real strengths worth keeping: zero-dependency install (`python server.py`), loopback-only binding, per-request SQLite with WAL, import preview, maintenance tools, encrypted vault, keyboard-first UX, PWA shell.
+
+## 2. Audit findings (verified), severity-ordered
+
+| # | Finding | Evidence | Severity |
+|---|---|---|---|
+| A1 | **Static server exposed everything under the repo root**: `GET /server.py`, `/tests/…`, and — with the default `data/` inside the root — the SQLite database were served (200). With a saved vault, `/data/.vault-key` + secrets were one path away. Path check was a string-prefix test (sibling-prefix bypass class). | Live probe: `/server.py` 200, `/data/openmedia.db` 200 | **High** (loopback-only, but trivially reachable via any local process or rebinding) |
+| A2 | **No Host validation (DNS rebinding)** and **no Origin/CSRF guard on POSTs**: a forged `Host: evil.example` received `/api/backup`; a foreign-Origin `text/plain` POST to `/api/state` succeeded (state-wipe/restore/settings-write from any visited website). | Live probe: backup 200, foreign POST 200 | **High** |
+| A3 | **Runtime DB committed to git** (`data/openmedia.db{,-wal,-shm}` tracked; no `.gitignore`). Library/history in VCS history. | `git ls-files` | **High** (privacy; history rewrite needed if ever shared) |
+| A4 | **All default Piped instances dead** (403/410/502 probed Dec 2026) → headline “keyless YouTube search” broken out of the box; failure was silent-ish (warning only). | Live probe of 12 Piped + 8 Invidious candidates; only `api.piped.private.coffee` answered | **High** (core USP) |
+| A5 | **Claim-vs-code gaps**: Rumble + media.ccc.de listed as playable but absent from `parseWeb` (fell through to external browsing); Odysee offered in API Discovery but server search silently returned empty (docs claimed LBRY `claim_search` that never existed in code); YouTube URL without id produced `embed/undefined`; Instagram reels embedded via `/p/…/embed`. | Source + live probe (`provider=odysee` → `results:[]`, no warnings) | Medium |
+| A6 | **No security headers** (no CSP, nosniff, framing, permissions policy) on any response. | Header inspection | Medium |
+| A7 | **Unbounded POST body** (memory DoS) and **SQLite connections never closed** (`with db() as con` commits but does not close; no `.close()` in server). | Source inspection | Medium |
+| A8 | **Health endpoint loaded the entire library** twice-ish per call (`len(saved_state()['items'])`) — O(n) on every settings open. | Source | Low |
+| A9 | **PWA not installable**: manifest `"icons":[]`, no version field; service-worker cache version (v3.0.1) drifted from app version (3.0.0); no version single-source test. | Files | Low |
+| A10 | **Zero accessibility labels** (`aria-label` count 0), icon-only controls rely on `title`; several suspected frame-blocked embeds (Reddit/X/TikTok vary by post) unverified live. | Source count; embeds not live-verified in audit | Low |
+| A11 | **Test coverage thin**: 9 happy-path smoke tests; nothing for security, parsing, embeds, vault, or error paths; hardcoded test port. | `tests/test_smoke.py` | Medium |
+| A12 | **Maintainability**: `app.js`/`index.html` are a handful of mega-lines; server mixes dense one-liners; state is payload-JSON in SQLite (no migrations/indexes beyond PK; acceptable at this scale, a ceiling later); custom HMAC-stream vault cipher (encrypt-then-MAC, sound construction for local secrets, but nonstandard — document, don't oversell as “AES”). | Source | Low |
+
+Not findings: loopback binding, vault file permissions intent, `esc()` usage in rendering (no XSS vector found in main flows), iframe sandbox on the browser hub, WAL + parameterized queries throughout.
+
+## 3. Shipped in 3.1.0 (“Follow”, this build)
+
+- **A1/A2/A6/A7/A8 fixed**: static allowlist (404 for file-like non-allowlisted paths, SPA fallback otherwise); Host allowlist (`127.0.0.1`/`localhost`/`::1`) → 403; POST requires same-site Origin (or none for local tools) + `application/json` → 403/415; CSP/nosniff/DENY/permissions headers on all responses; 25 MB body cap → 413; `db_conn()` always closes; health uses `COUNT(*)`.
+- **A3 fixed (forward)**: `.gitignore` for `data/*`, DB files untracked via `git rm --cached` (working copies untouched). **Action for maintainers: if this repo was ever pushed/shared, rewrite history (e.g. `git filter-repo`) — untracking does not purge old commits.**
+- **A9 fixed**: generated 192/512 PNG icons (maskable), manifest `version`, SW cache `v3.1.0` precaching icons, version-consistency test.
+- **A5 fixed**: Rumble + media.ccc.de `parseWeb` embeds, Instagram reel embeds, YouTube id guards; paste-only providers warn honestly; unknown provider → 400.
+- **A4 mitigated**: defaults now `api.piped.private.coffee` (verified live) + `pipedapi.kavin.rocks`, env-overridable (`OPENMEDIA_PIPED`). Instance churn is structural — see 4.0 auto-discovery below.
+- **3.1 feature — Follow**: `/api/feed` keyless subscription feeds (YouTube channel via Piped channels endpoint with official-RSS fallback, `/@handle` resolution, PeerTube account/channel endpoints, Internet Archive collections; graceful warnings otherwise), sidebar ↻ refresh, New Episodes inbox (`newfeed` view, NEW badges, per-subscription unread counts, mark-read on exit), feed metadata persisted + exported, Media Session controls, real PiP attempt for native video.
+- **A10 partially**: landmark controls gained `aria-label`s; embed health remains roadmap (3.2).
+- **A11 improved**: 25 tests (security, allowlist, validation, feed parsing, Piped mapping, vault tamper, versions). Live-verified: YouTube keyless search (12 results), YouTube channel feed (12 results), all 18 security probes.
+
+## 3b. Shipped in 3.2.0 (“Offline & Playback”)
+
+Implemented the 3.2 items from §4 (below, now marked shipped/residual): yt-dlp offline saves with SQLite job tracking + Range file serving; embed-health diagnostics (live-verified: Reddit + ccc.de event pages are frame-blocked, most others allowed); Piped startup health-ordering; per-provider speed memory; chapter strip; Media Session position; and a media.ccc.de search rebuild after live probing showed the frab API had moved identity/links to events (old code emitted `/v/None`). All five keyless search providers live-verified (12 results each); a real 788 KB download completed, ranged, played-file metadata verified, and deleted through the API. Tests: 33. One classifier bug was caught by live header inspection and fixed (`frame-ancestors` does not fall back to `default-src` per CSP spec — Vimeo/TikTok/Instagram were false-flagged before the fix).
+
+## 4. Forward roadmap
+
+### 3.2 — Offline & Playback (shipped in 3.2.0; residuals)
+Shipped: yt-dlp sidecar (argv exec, 2-job concurrency, SQLite job tracking, Range-streamed playback, cancel/delete, private-URL rejection); embed-health probe (16 origins, XFO/CSP `frame-ancestors` classification — Reddit post pages + ccc.de event pages are `SAMEORIGIN`-blocked, see below); startup Piped health-ordering; per-provider speed memory; description chapters; Media Session position state; media.ccc.de search rebuilt on the current frab API shape (direct-MP4 playback).
+Residuals:
+- **Reddit playback**: post-page iframes are frame-blocked and the legacy `embed.redditmedia.com/?url=` endpoint 404s; the supported widget is a JS script (`embed.reddit.com/widgets.js`) — needs a dedicated widget mode (CSP allowlist for that script origin) or accept external-only.
+- **Pasted media.ccc.de links** still attempt the (blocked) event page; only search-discovered items get direct MP4s. A `/api/resolve` endpoint (slug → event → recording_url) would close this.
+- **Twitframe** (X embeds) is a third-party intermediary and was unreachable during verification; replace or drop to external-only if it stays down.
+- **Embed-health probe uses sample URLs** — policies can differ per content (e.g. ccc.de 404 pages vs real events); treat output as heuristic, and prefer real-item probes (via API-discovered items) when available.
+- Offline saves: surface source licence where known; consider format/quality choice and audio-only extraction (`-x`) as explicit user options.
+
+### 3.3 — Sync & Share
+- Optional E2E-encrypted sync to user-supplied WebDAV/S3 (client-side encryption with a user passphrase; server stores opaque blobs). Conflict policy: last-write-wins per collection with a visible merge log — no silent overwrites.
+- Share links (read-only library/playlist snapshots as signed JSON), collaborative playlists (same blob model).
+- OAuth device flows only where a provider supports user-supplied client IDs (YouTube, Twitch) — passwords still never touch OpenMedia.
+- Prerequisite: replace the custom vault cipher with a vetted AEAD (e.g. AES-GCM via `cryptography`, or a documented stdlib-only construction kept clearly labeled), with key rotation and vault export/recovery UX.
+
+### 3.4 — Intelligence (on-device only)
+- “More like this” v2: blend the current tag/source/rating heuristic with TF-IDF over titles/descriptions (pure stdlib/JS, no network).
+- Cross-provider dedupe v2 (same video mirrored across YouTube/Odysee/Archive by id/title/duration), auto-tag suggestions, weekly digest (private, generated locally, exportable).
+
+### 4.0 — Platform & maintainability
+- Package as a signed desktop app (Tauri preferred for size; Electron fallback) with auto-update; keep the zero-dependency `python server.py` path as the portable fallback.
+- Split `app.js` into ES modules with a real build step + linter/formatter in CI; format `index.html`; move version to a single source (`VERSION` in server, injected into manifest/SW at startup or asserted by test — test already guards drift).
+- Data layer: add `schema_version` + migrations, indexes on `items(library, updated)`, paginated state sync (today every save uploads the whole library — fine ≤10⁴ items, a ceiling beyond).
+- Auto-discovery of healthy Piped/Invidious instances (fetched, probed, cached instance list; user pins still win).
+
+### Non-goals (reaffirmed)
+Hosting/transcoding (Kodi/Plex territory), DRM circumvention, credential harvesting, scraping against provider terms, phone-home analytics. The USP stays: *one local-first library for local files and the top video sites of the web — no account required, keys optional, data portable.*
+
+## 5. Risks & mitigations
+- **Provider/API drift** (instant, observed with Piped): data-driven catalog, per-provider graceful degradation, honest warnings, embed-health diagnostics (3.2).
+- **Instance churn**: env override today; health-ordered auto-discovery in 3.2/4.0. Never hard-fail the app on a dead instance.
+- **Security regressions**: keep the new guard tests; any new endpoint must inherit Host/Origin/content-type policy by default; never serve outside the static allowlist.
+- **Privacy**: runtime data stays git-ignored and loopback-only; sync (3.3) is opt-in and E2E-encrypted; old git history containing the DB is the one residual exposure (see §3).
+- **Legal/ToS**: sign-in happens on provider sites; offline saving (3.2) is user-initiated for permitted content only, with licence surfacing.

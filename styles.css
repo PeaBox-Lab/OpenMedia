@@ -94,4 +94,11 @@ dialog{border-radius:18px;border-color:#2b3a5e;background:linear-gradient(180deg
 .welcome-hint ol b{color:var(--text)}
 .welcome-hint button{width:100%;text-align:center;margin-top:6px}
 .welcome-hint kbd{font-size:10px}
+.new-badge{color:var(--accent2);font-size:10px;letter-spacing:.6px}
+.chapters{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:8px 10px;background:var(--panel);border-top:1px solid var(--line)}
+.chapters button{padding:5px 9px;font-size:12px;background:var(--panel2);border:1px solid var(--line);border-radius:999px}
+.download-row{display:flex;justify-content:space-between;gap:10px;padding:10px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;margin-bottom:8px}
+.download-meta{min-width:0;flex:1}.download-meta b,.download-meta small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.download-meta small{color:var(--muted)}
+.download-bar{height:6px;background:#0008;border-radius:99px;margin-top:6px;overflow:hidden}.download-bar span{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+.download-actions{display:flex;gap:6px;align-items:flex-start}.embed-health{display:grid;gap:7px;margin-top:10px}
 

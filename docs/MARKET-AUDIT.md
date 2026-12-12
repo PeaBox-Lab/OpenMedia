@@ -2,6 +2,8 @@
 
 Prepared: 2026-11-13 · Current release: 2.0.0 → Roadmap target: 3.0.0
 
+> **Status update (2026-12):** historical snapshot. 3.0.0 shipped as described in §5 (with three overclaims found by the later engineering audit: Rumble/ccc.de playback, Odysee search, and default Piped instances — all addressed in 3.1.0). The current audit and forward roadmap (3.2–4.0) live in `docs/ROADMAP.md`.
+
 ## 1. What OpenMedia is today
 
 A local-first, API-optional "Browser Hub" for video/audio/image that:

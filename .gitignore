@@ -1,0 +1,6 @@
+# Local runtime data — must never be committed (contains your library, history, and vault key location)
+data/*
+!data/.gitkeep
+
+__pycache__/
+*.pyc

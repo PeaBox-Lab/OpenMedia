@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, os, secrets, sqlite3, time, urllib.parse
+import base64, concurrent.futures, hashlib, hmac, ipaddress, json, mimetypes, os, re, secrets, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -8,7 +10,12 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parent; DATA=Path(os.getenv('OPENMEDIA_DATA', ROOT/'data')); DATA.mkdir(exist_ok=True); STARTED=time.time()
 HOST='127.0.0.1'; PORT=int(os.getenv('OPENMEDIA_PORT','8080')); DB=DATA/'openmedia.db'; VAULT=DATA/'provider-secrets.json'; KEY=DATA/'.vault-key'; TTL=600
-VERSION='3.0.0'
+DOWNLOADS=DATA/'downloads'; DOWNLOADS.mkdir(exist_ok=True)
+VERSION='3.2.0'
+MAX_BODY=25*1024*1024
+STATIC_FILES={'index.html','styles.css','app.js','sw.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'}
+LOCAL_HOSTS={'127.0.0.1','localhost','::1'}
+CSP="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'self'"
 def db():
     con=sqlite3.connect(DB,timeout=10);con.row_factory=sqlite3.Row
     con.executescript('''
@@ -18,9 +25,19 @@ def db():
     CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,payload TEXT NOT NULL,library TEXT DEFAULT '',favorite INTEGER DEFAULT 0,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY,position REAL NOT NULL,duration REAL NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS app_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY,url TEXT NOT NULL,title TEXT DEFAULT '',status TEXT NOT NULL,file TEXT DEFAULT '',size INTEGER DEFAULT 0,progress REAL DEFAULT 0,error TEXT DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL);
     ''');return con
+@contextmanager
+def db_conn():
+    con=db()
+    try:
+        yield con;con.commit()
+    except Exception:
+        con.rollback();raise
+    finally:
+        con.close()
 def init_db():
-    with db() as con:con.execute('DELETE FROM cache WHERE created<?',(time.time()-86400*30,))
+    with db_conn() as con:con.execute('DELETE FROM cache WHERE created<?',(time.time()-86400*30,))
 def vault_key():
     if not KEY.exists():
         KEY.write_bytes(secrets.token_bytes(32))
@@ -52,19 +69,22 @@ def fetch_json(url,headers=None,retries=3):
     last=None
     for attempt in range(retries):
         try:
-            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.0',**(headers or {})})
+            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2',**(headers or {})})
             with urlopen(req,timeout=15) as res:return json.loads(res.read().decode())
         except (HTTPError,URLError,TimeoutError) as e:
             last=e
             if isinstance(e,HTTPError) and e.code<500 and e.code!=429:break
             time.sleep(.35*(2**attempt))
     raise last
+def fetch_text(url,headers=None,timeout=15):
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2',**(headers or {})})
+    with urlopen(req,timeout=timeout) as res:return res.read()
 def cached(key,fn):
-    with db() as con:
+    with db_conn() as con:
         row=con.execute('SELECT payload,created FROM cache WHERE key=?',(key,)).fetchone()
         if row and time.time()-row['created']<TTL:return json.loads(row['payload']),True
     value=fn()
-    with db() as con:con.execute('INSERT OR REPLACE INTO cache VALUES(?,?,?)',(key,json.dumps(value),time.time()))
+    with db_conn() as con:con.execute('INSERT OR REPLACE INTO cache VALUES(?,?,?)',(key,json.dumps(value),time.time()))
     return value,False
 def result(provider,ident,title,kind,thumb,url,embed='',duration=None,published=None,description=''):
     return {'id':f'{provider}:{kind}:{ident}','provider':provider,'type':kind,'title':title or 'Untitled','thumbnail':thumb or '','sourceUrl':url or '','embedUrl':embed or '','duration':duration,'publishedAt':published,'description':description or ''}
@@ -91,18 +111,19 @@ PROVIDER_CATALOG=[
  {'id':'instagram','name':'Instagram','category':'short','keyless':True,'signIn':'https://www.instagram.com/accounts/login/','apiConsole':'https://developers.facebook.com/','credentials':'','credentialHelp':'Paste post/reel links; /embed endpoint','docs':'https://developers.facebook.com/docs/instagram-platform','search':'paste links','embed':True,'capabilities':['embed']},
  {'id':'piped','name':'Piped / Invidious','category':'video','keyless':True,'signIn':'https://piped.video/','apiConsole':'','credentials':'','credentialHelp':'Keyless YouTube frontends; instance list auto-failover','docs':'https://github.com/TeamPiped/Piped','search':'keyless YouTube search (used automatically)','embed':True,'capabilities':['search','embed','channels']},
 ]
-PIPED_INSTANCES=[u.rstrip('/') for u in os.getenv('OPENMEDIA_PIPED','https://pipedapi.kavin.rocks https://pipedapi.adminforge.de https://pipedapi.reallyaweso.me').split()]
+PIPED_INSTANCES=[u.rstrip('/') for u in os.getenv('OPENMEDIA_PIPED','https://api.piped.private.coffee https://pipedapi.kavin.rocks').split()]
+def piped_result(x):
+    url=x.get('url') or '';ident=url.rsplit('v=',1)[-1].split('&')[0] if 'v=' in url else (x.get('id') or '')
+    if not ident:return None
+    thumb=x.get('thumbnail') or ''
+    if isinstance(thumb,dict):thumb=thumb.get('url','')
+    return result('YouTube',ident,x.get('title'),'video',thumb,f'https://www.youtube.com/watch?v={ident}',f'https://www.youtube-nocookie.com/embed/{ident}?autoplay=1',x.get('duration'),x.get('uploadedDate') or x.get('uploaded'),x.get('shortDescription') or '')
 def piped_search(q,limit,order):
     sort={'date':'upload_date','title':'relevance'}.get(order,'relevance');last=None
     for base in PIPED_INSTANCES:
         try:
-            data=fetch_json(base+'/search?'+urlencode({'q':q,'filter':'videos','sort_by':sort}),retries=1);out=[]
-            for x in (data if isinstance(data,list) else data.get('items',[]))[:limit]:
-                url=x.get('url') or '';ident=url.rsplit('v=',1)[-1].split('&')[0] if 'v=' in url else (x.get('id') or '')
-                if not ident:continue
-                thumb=(x.get('thumbnail') or '')
-                if isinstance(x.get('thumbnail'),dict):thumb=x['thumbnail'].get('url','')
-                out.append(result('YouTube',ident,x.get('title'),'video',thumb,f'https://www.youtube.com/watch?v={ident}',f'https://www.youtube-nocookie.com/embed/{ident}?autoplay=1',x.get('duration'),x.get('uploadedDate') or x.get('uploaded'),x.get('shortDescription') or ''))
+            data=fetch_json(base+'/search?'+urlencode({'q':q,'filter':'videos','sort_by':sort}),retries=1)
+            out=[r for x in (data if isinstance(data,list) else data.get('items',[]))[:limit] if (r:=piped_result(x))]
             return out,[]
         except Exception as e:last=e
     raise last or ValueError('No Piped instance reachable')
@@ -111,13 +132,50 @@ def piped_playlist(pid,limit=50):
     last=None
     for base in PIPED_INSTANCES:
         try:
-            data=fetch_json(base+'/playlists/'+urllib.parse.quote(pid,safe=''),retries=1);out=[]
-            for x in (data.get('relatedStreams') or data.get('videos') or [])[:limit]:
-                url=x.get('url') or '';ident=url.rsplit('v=',1)[-1].split('&')[0] if 'v=' in url else (x.get('id') or '')
-                if ident:out.append(result('YouTube',ident,x.get('title'),'video',x.get('thumbnail') or '',f'https://www.youtube.com/watch?v={ident}',f'https://www.youtube-nocookie.com/embed/{ident}?autoplay=1',x.get('duration'),None,''))
+            data=fetch_json(base+'/playlists/'+urllib.parse.quote(pid,safe=''),retries=1)
+            out=[r for x in (data.get('relatedStreams') or data.get('videos') or [])[:limit] if (r:=piped_result(x))]
             return out,[]
         except Exception as e:last=e
     raise last or ValueError('No Piped instance reachable')
+
+def piped_channel(cid,limit=12):
+    last=None
+    for base in PIPED_INSTANCES:
+        try:
+            data=fetch_json(base+'/channels/'+urllib.parse.quote(cid,safe=''),retries=1)
+            out=[r for x in (data.get('relatedStreams') or [])[:limit] if (r:=piped_result(x))]
+            return out,[]
+        except Exception as e:last=e
+    raise last or ValueError('No Piped instance reachable')
+
+def piped_channel_id(handle):
+    last=None
+    for base in PIPED_INSTANCES:
+        try:
+            data=fetch_json(base+'/search?'+urlencode({'q':handle,'filter':'channels'}),retries=1)
+            for x in (data if isinstance(data,list) else data.get('items',[])):
+                url=x.get('url') or '';cid=x.get('id') or (url.rstrip('/').rsplit('/',1)[-1] if url else '')
+                if cid and ('channel' in url or len(cid)>10):return cid
+            return None
+        except Exception as e:last=e
+    raise last or ValueError('No Piped instance reachable')
+
+def youtube_rss(cid):
+    raw=fetch_text('https://www.youtube.com/feeds/videos.xml?'+urlencode({'channel_id':cid}))
+    root=ET.fromstring(raw);ns={'atom':'http://www.w3.org/2005/Atom','media':'http://search.yahoo.com/mrss/'};out=[]
+    for entry in root.findall('atom:entry',ns)[:12]:
+        ident=(entry.findtext('atom:id','',ns).rsplit(':',1)[-1] or '').strip()
+        if not ident:continue
+        link='';author=entry.findtext('atom:author/atom:name','',ns)
+        for el in entry.findall('atom:link',ns):
+            if el.get('rel') in (None,'alternate'):link=el.get('href','');break
+        thumb_el=entry.find('media:group/media:thumbnail',ns);thumb=thumb_el.get('url','') if thumb_el is not None else ''
+        out.append(result('YouTube',ident,entry.findtext('atom:title','',ns).strip() or 'Untitled','video',thumb,link or f'https://www.youtube.com/watch?v={ident}',f'https://www.youtube-nocookie.com/embed/{ident}?autoplay=1',None,entry.findtext('atom:published','',ns) or None,f'By {author}' if author else ''))
+    return out
+
+def youtube_channel_feed(cid):
+    try:return piped_channel(cid)
+    except Exception:return youtube_rss(cid),[]
 
 def youtube_search(q,kind,limit,duration,published,order):
     key=secret('YOUTUBE_API_KEY')
@@ -178,20 +236,113 @@ def archive(q,limit,order):
         if ident:out.append(result('Internet Archive',ident,x.get('title'),'video',f'https://archive.org/services/img/{ident}',f'https://archive.org/details/{ident}',f'https://archive.org/embed/{ident}',None,x.get('addeddate'),x.get('description') if isinstance(x.get('description'),str) else ''))
     return out,[]
 
+def _int_or_none(v):
+    try:return int(v)
+    except (TypeError,ValueError):return None
 def ccc(q,limit,order):
+    # frab API shape: identity/links/thumbs live on the EVENT; recordings carry only files.
+    # Event pages send X-Frame-Options: SAMEORIGIN, so playback uses the direct MP4 (recording_url) natively.
     data=fetch_json('https://media.ccc.de/public/events/search?'+urlencode({'q':q,'sort':'date' if order=='date' else 'relevance'}));out=[]
     for x in (data.get('events') or [])[:limit]:
-        for v in x.get('recordings',[])[:1]:
-            ident=v.get('guid') or str(v.get('id'));thumb=(v.get('poster_url') or x.get('logo_url') or '')
-            out.append(result('media.ccc.de',ident,f"{x.get('title','')} — {v.get('title','')}".strip(' —'),'video',thumb,v.get('frontend_link') or f"https://media.ccc.de/v/{ident}",v.get('frontend_link') or '',v.get('duration'),v.get('published'),v.get('description') or x.get('description') or ''))
+        ident=x.get('guid') or x.get('slug')
+        if not ident:continue
+        recs=[v for v in (x.get('recordings') or []) if v.get('recording_url')]
+        rec=next((v for v in recs if v.get('mime_type')=='video/mp4' and v.get('high_quality')),next((v for v in recs if v.get('mime_type')=='video/mp4'),recs[0] if recs else None))
+        page=x.get('frontend_link') or f'https://media.ccc.de/v/{ident}'
+        title=x.get('title') or 'Untitled'
+        if x.get('subtitle'):title=f"{title} — {x['subtitle']}"
+        r=result('media.ccc.de',ident,title,'video',x.get('poster_url') or x.get('thumb_url') or '',page,'',_int_or_none(x.get('duration')) or _int_or_none(rec.get('length')) if rec else _int_or_none(x.get('duration')),x.get('release_date') or x.get('date'),x.get('description') or '')
+        if rec:r['url']=(rec['recording_url'].rsplit('/',1)[0]+'/'+rec['filename']) if rec.get('filename') else rec['recording_url']+'.mp4'
+        out.append(r)
     return out,[]
 
 def duration_ok(seconds,key):
     if key=='any' or seconds is None:return True
     return seconds<240 if key=='short' else 240<=seconds<=1200 if key=='medium' else seconds>1200
+FEED_PROVIDER_ALIASES={'internetarchive':'archive','media.ccc.de':'ccc','x(twitter)':'x','twitter':'x','other':''}
+def canon_provider(provider):
+    p=(provider or '').strip().lower()
+    return FEED_PROVIDER_ALIASES.get(p.replace(' ',''),FEED_PROVIDER_ALIASES.get(p,p.replace(' ','')))
+def parse_feed_target(provider,url):
+    """Pure URL parser for subscription feeds. Returns (kind,key,extra) or None; no network calls."""
+    try:u=urlparse((url or '').strip());h=(u.hostname or '').lower();parts=[urllib.parse.unquote(p) for p in u.path.split('/') if p]
+    except Exception:return None
+    if not h:return None
+    prov=canon_provider(provider)
+    if not prov:
+        if 'youtube.com' in h or h=='youtu.be':prov='youtube'
+        elif 'archive.org' in h:prov='archive'
+        elif 'media.ccc.de' in h:prov='ccc'
+        else:prov=''
+    if prov=='youtube':
+        if 'channel' in parts:
+            i=parts.index('channel')
+            if i+1<len(parts) and parts[i+1].startswith('UC'):return ('youtube-channel',parts[i+1],None)
+            return None
+        for p in parts:
+            if p.startswith('@') and len(p)>1:return ('youtube-handle',p,None)
+        return None
+    if prov=='peertube':
+        base=f'{u.scheme or "https"}://{u.netloc}'
+        if parts and parts[0]=='a' and len(parts)>1:return ('peertube-account',parts[1].lstrip('@'),base)
+        if parts and parts[0].startswith('@'):return ('peertube-account',parts[0].lstrip('@'),base)
+        if parts and parts[0]=='join' and len(parts)>1:return ('peertube-channel',parts[-1].lstrip('@'),base)
+        if parts and parts[0] in ('c','video-channels') and len(parts)>1:return ('peertube-channel',parts[1].lstrip('@'),base)
+        return None
+    if prov=='archive':
+        if 'details' in parts:
+            i=parts.index('details')
+            if i+1<len(parts):return ('archive-collection',parts[i+1].lstrip('@'),None)
+        return None
+    if prov=='ccc':
+        if parts and parts[0]=='c' and len(parts)>1:return ('ccc-conference',parts[1],None)
+        return None
+    return None
+
+def peertube_named(base,kind,name,limit=12):
+    path=('/api/v1/accounts/' if kind=='peertube-account' else '/api/v1/video-channels/')+urllib.parse.quote(name,safe='@')
+    data=fetch_json(base+path+'?'+urlencode({'count':limit,'sort':'-publishedAt','start':0}));out=[]
+    for x in data.get('data',[]):
+        ident=x.get('uuid') or x.get('shortUUID') or x.get('id');host=x.get('account',{}).get('host') or urlparse(base).netloc;thumb=x.get('thumbnailPath') or ''
+        if thumb.startswith('/'):thumb=f'https://{host}{thumb}'
+        if ident:out.append(result('PeerTube',str(ident),x.get('name'),'video',thumb,x.get('url') or f'https://{host}/w/{ident}',f'https://{host}/videos/embed/{ident}?autoplay=1',x.get('duration'),x.get('publishedAt'),x.get('description')))
+    return out
+
+def feed(provider,url):
+    target=parse_feed_target(provider,url)
+    if not target:
+        prov=canon_provider(provider)
+        return {'provider':prov,'results':[],'warnings':['Could not find a keyless feed for this subscription URL — paste the channel page in the Browser Hub, or use a YouTube channel URL, PeerTube account/channel URL, or Internet Archive collection URL'],'source':url}
+    kind,key,extra=target
+    if kind=='youtube-channel':found,w=youtube_channel_feed(key)
+    elif kind=='youtube-handle':
+        cid=piped_channel_id(key)
+        if not cid:return {'provider':'youtube','results':[],'warnings':[f'No YouTube channel found for {key} via keyless search'],'source':url}
+        found,w=youtube_channel_feed(cid)
+    elif kind in ('peertube-account','peertube-channel'):
+        try:found=peertube_named(extra,kind,key);w=[]
+        except Exception:
+            other='peertube-channel' if kind=='peertube-account' else 'peertube-account'
+            found=peertube_named(extra,other,key);w=[]
+    elif kind=='archive-collection':
+        data=fetch_json('https://archive.org/advancedsearch.php?'+urlencode({'q':f'collection:({key})','fl[]':['identifier','title','description','addeddate'],'rows':12,'output':'json','sort[]':'-addeddate'},doseq=True));found=[];w=[]
+        for x in data.get('response',{}).get('docs',[]):
+            ident=x.get('identifier')
+            if ident:found.append(result('Internet Archive',ident,x.get('title'),'video',f'https://archive.org/services/img/{ident}',f'https://archive.org/details/{ident}',f'https://archive.org/embed/{ident}',None,x.get('addeddate'),x.get('description') if isinstance(x.get('description'),str) else ''))
+    elif kind=='ccc-conference':
+        return {'provider':'ccc','results':[],'warnings':['media.ccc.de conferences have no public feed endpoint — use API Discovery search for this conference instead'],'source':url}
+    else:found,w=[],[]
+    return {'provider':canon_provider(provider) or kind.split('-')[0],'results':found,'warnings':w,'source':url}
+
 def search(params):
     q=params.get('q',[''])[0].strip();provider=params.get('provider',['all'])[0];kind=params.get('type',['video'])[0];duration=params.get('duration',['any'])[0];published=params.get('published',['any'])[0];order=params.get('order',['relevance'])[0]
     if not q:raise ValueError('Search query is required')
+    searchable={'youtube','vimeo','dailymotion','peertube','archive','ccc'}
+    paste_only={'soundcloud','twitch','tiktok','reddit','bilibili','rumble','odysee','kick','niconico','x','instagram','piped'}
+    if provider!='all' and provider not in searchable|paste_only:raise ValueError(f'Unknown provider: {provider}')
+    if provider in paste_only:
+        label=next((p['name'] for p in PROVIDER_CATALOG if p['id']==provider),provider)
+        return {'query':q,'results':[],'warnings':[f'{label} is paste-link only (no keyless search API) — paste a link in the Browser Hub instead']}
     names=['youtube','vimeo','dailymotion','peertube','archive','ccc'] if provider=='all' else [provider];out=[];warnings=[]
     for name in names:
         if kind!='video' and name!='youtube':continue
@@ -209,7 +360,7 @@ def search(params):
     elif order=='date':out.sort(key=lambda x:x.get('publishedAt') or '',reverse=True)
     return {'query':q,'results':out,'warnings':warnings}
 def saved_state():
-    with db() as con:
+    with db_conn() as con:
         libs=[r['name'] for r in con.execute('SELECT name FROM libraries ORDER BY created')]
         items=[]
         for r in con.execute('SELECT payload,library,favorite FROM items ORDER BY updated DESC'):
@@ -219,7 +370,7 @@ def saved_state():
     return {'libraries':libs,'items':items,'progress':progress,'queue':extra.get('queue',[]),'history':extra.get('history',[]),'preferences':extra.get('preferences',{})}
 def save_state(payload):
     libs=payload.get('libraries',[]);items=payload.get('items',[])
-    with db() as con:
+    with db_conn() as con:
         if payload.get('replaceItems'):
             keep=[x.get('id') for x in items if x.get('id')]
             if keep:con.execute('DELETE FROM items WHERE id NOT IN ('+','.join('?'*len(keep))+')',keep)
@@ -236,18 +387,190 @@ def save_state(payload):
         for key in ('queue','history','preferences'):
             if key in payload:con.execute('INSERT OR REPLACE INTO app_state VALUES(?,?,?)',(key,json.dumps(payload[key]),time.time()))
 def diagnostics():
-    with db() as con:
-        counts={name:con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0] for name in ('libraries','items','progress','cache','app_state')}
-    return {'version':VERSION,'uptimeSeconds':round(time.time()-STARTED,1),'databaseBytes':DB.stat().st_size if DB.exists() else 0,'tables':counts,'vaultConfigured':VAULT.exists(),'host':HOST,'port':PORT}
+    with db_conn() as con:
+        counts={name:con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0] for name in ('libraries','items','progress','cache','app_state','downloads')}
+    tool=download_tool()
+    return {'version':VERSION,'uptimeSeconds':round(time.time()-STARTED,1),'databaseBytes':DB.stat().st_size if DB.exists() else 0,'tables':counts,'vaultConfigured':VAULT.exists(),'host':HOST,'port':PORT,'pipedInstances':PIPED_INSTANCES,'offlineDownloads':{'available':tool['available'],'label':tool['label'],'directory':'data/downloads'}}
 def restore_state(payload):
     state=payload.get('state',payload)
-    with db() as con:
+    with db_conn() as con:
         for table in ('libraries','items','progress','app_state'):con.execute(f'DELETE FROM {table}')
     save_state(state)
-    with db() as con:
+    with db_conn() as con:
         for ident,value in (state.get('progress') or {}).items():
             con.execute('INSERT OR REPLACE INTO progress VALUES(?,?,?,?)',(ident,float(value.get('position',0)),float(value.get('duration',0)),float(value.get('updated',time.time()))))
     return saved_state()
+
+class ToolUnavailable(Exception):pass
+ACTIVE_DOWNLOADS={};DOWNLOAD_SLOTS=threading.Semaphore(2)
+def download_tool():
+    exe=shutil.which('yt-dlp')
+    if exe:return {'available':True,'command':[exe],'label':f'yt-dlp ({exe})'}
+    try:
+        import importlib.util
+        if importlib.util.find_spec('yt_dlp'):return {'available':True,'command':[sys.executable,'-m','yt_dlp'],'label':'yt-dlp (Python module)'}
+    except Exception:pass
+    return {'available':False,'command':[],'label':'yt-dlp not found — install with: pip install yt-dlp'}
+def validate_download_url(url):
+    u=urlparse((url or '').strip())
+    if u.scheme not in ('http','https') or not u.hostname:raise ValueError('A valid http(s) URL is required')
+    if u.username or u.password:raise ValueError('URLs with embedded credentials are not allowed')
+    h=u.hostname.lower()
+    if h=='localhost' or h.endswith('.local'):raise ValueError('Local addresses are not allowed for downloads')
+    try:
+        ip=ipaddress.ip_address(h)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:raise ValueError('Private or reserved addresses are not allowed for downloads')
+    except ValueError as e:
+        if 'not allowed' in str(e):raise
+    return u
+def yt_dlp_args(template,url):
+    return ['--no-playlist','--restrict-filenames','--newline','--no-warnings','-o',template,url]
+def download_update(jid,**fields):
+    allowed={'status','file','size','progress','error','title'}
+    items=[(k,v) for k,v in fields.items() if k in allowed]
+    if not items:return
+    with db_conn() as con:con.execute(f"UPDATE downloads SET {','.join(k+'=?' for k,_ in items)},updated=? WHERE id=?",[v for _,v in items]+[time.time(),jid])
+def download_rows():
+    with db_conn() as con:rows=[dict(r) for r in con.execute('SELECT * FROM downloads ORDER BY created DESC')]
+    for r in rows:r['fileUrl']=f"/api/downloads/files/{urllib.parse.quote(r['file'])}" if r.get('file') else ''
+    return rows
+def adopt_download_files(rows):
+    known_files={r['file'] for r in rows if r.get('file')};known_dirs={r['id'] for r in rows}
+    for p in sorted(DOWNLOADS.rglob('*')):
+        if not p.is_file():continue
+        rel=p.relative_to(DOWNLOADS).as_posix()
+        if rel in known_files or rel.split('/')[0] in known_dirs:continue
+        try:size=p.stat().st_size
+        except OSError:continue
+        jid=secrets.token_hex(6)
+        with db_conn() as con:con.execute('INSERT OR IGNORE INTO downloads VALUES(?,?,?,?,?,?,?,?,?,?)',(jid,'',p.stem,'done',rel,size,100,'',time.time(),time.time()))
+def list_downloads():
+    adopt_download_files(download_rows());return download_rows()
+def run_download(jid,url,prefix,title=''):
+    with DOWNLOAD_SLOTS:
+        download_update(jid,status='running');jobdir=DOWNLOADS/jid;jobdir.mkdir(parents=True,exist_ok=True)
+        template=str(jobdir/'%(title).80s.%(ext)s');tail='';last_pct=-1;last_t=0
+        try:proc=subprocess.Popen(prefix+yt_dlp_args(template,url),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+        except OSError as e:download_update(jid,status='error',error=str(e)[:500]);return
+        ACTIVE_DOWNLOADS[jid]=proc
+        try:
+            for line in proc.stdout or []:
+                tail=(tail+line)[-1200:]
+                if '[download]' not in line:continue
+                m=re.search(r'(\d+(?:\.\d+)?)%',line)
+                if m:
+                    pct=float(m.group(1))
+                    if abs(pct-last_pct)>=1 or time.time()-last_t>2:download_update(jid,progress=pct);last_pct=pct;last_t=time.time()
+            rc=proc.wait()
+        finally:ACTIVE_DOWNLOADS.pop(jid,None)
+        files=[p for p in jobdir.glob('*') if p.is_file()]
+        if rc==0 and files:
+            f=max(files,key=lambda p:p.stat().st_size);rel=f.relative_to(DOWNLOADS).as_posix()
+            download_update(jid,status='done',progress=100,file=rel,size=f.stat().st_size,error='',title=title or f.stem.replace('_',' '))
+        else:download_update(jid,status='error',error=(tail.strip()[-500:] or f'yt-dlp exited with code {rc}'))
+def start_download(url,title=''):
+    validate_download_url(url);tool=download_tool()
+    if not tool['available']:raise ToolUnavailable(tool['label'])
+    jid=secrets.token_hex(6);now=time.time()
+    with db_conn() as con:con.execute('INSERT INTO downloads VALUES(?,?,?,?,?,?,?,?,?,?)',(jid,url,(title or '')[:200],'queued','',0,0,'',now,now))
+    threading.Thread(target=run_download,args=(jid,url,tool['command'],title or ''),daemon=True).start()
+    return next(r for r in download_rows() if r['id']==jid)
+def find_download(jid):
+    return next((r for r in download_rows() if r['id']==jid),None)
+def cancel_download(jid):
+    if not find_download(jid):return False
+    proc=ACTIVE_DOWNLOADS.get(jid)
+    if proc:
+        try:proc.terminate()
+        except Exception:pass
+    download_update(jid,status='cancelled',error='Cancelled by user');return True
+def delete_download(jid):
+    row=find_download(jid)
+    if not row:return False
+    proc=ACTIVE_DOWNLOADS.get(jid)
+    if proc:
+        try:proc.terminate()
+        except Exception:pass
+    with db_conn() as con:con.execute('DELETE FROM downloads WHERE id=?',(jid,))
+    jobdir=DOWNLOADS/jid
+    if jobdir.is_dir():shutil.rmtree(jobdir,ignore_errors=True)
+    elif row.get('file'):
+        p=(DOWNLOADS/row['file']).resolve()
+        try:
+            p.relative_to(DOWNLOADS.resolve())
+            if p.is_file():p.unlink()
+        except (ValueError,OSError):pass
+    return True
+def parse_range(header,size):
+    if size<=0:return (0,-1)
+    if not header:return (0,size-1)
+    m=re.match(r'bytes=(\d*)-(\d*)$',header.strip())
+    if not m:return (0,size-1)
+    a,b=m.groups()
+    if a=='':
+        n=int(b) if b else 0
+        return (max(0,size-n),size-1) if n>0 else (0,size-1)
+    start=int(a);end=int(b) if b else size-1
+    if start>end or start>=size:return None
+    return (start,min(end,size-1))
+
+EMBED_PROBES=[
+ ('YouTube','https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ','Playable embed'),
+ ('Vimeo','https://player.vimeo.com/video/76979871','Playable embed'),
+ ('Dailymotion','https://www.dailymotion.com/embed/video/x8w2k8h','Playable embed'),
+ ('SoundCloud','https://w.soundcloud.com/player/?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack','Playable embed'),
+ ('Twitch','https://player.twitch.tv/?channel=twitch&parent=127.0.0.1','Playable embed (live/channel)'),
+ ('TikTok','https://www.tiktok.com/embed/v2/7253584121514927361','Playable embed'),
+ ('Reddit','https://www.reddit.com/comments/1abc/?embed=true','Suspect — posts often refuse framing; external fallback'),
+ ('Bilibili','https://player.bilibili.com/player.html?bvid=BV1xx411c7mD','Playable embed'),
+ ('Odysee','https://odysee.com/$/embed/example','Playable embed'),
+ ('Internet Archive','https://archive.org/embed/example','Playable embed'),
+ ('Niconico','https://embed.nicovideo.jp/watch/sm9','Playable embed'),
+ ('Kick','https://player.kick.com/example','Playable embed (live/channel)'),
+ ('X (Twitter)','https://twitframe.com/show?url=https%3A%2F%2Fx.com%2Fexample%2Fstatus%2F1','Third-party intermediary (Twitframe)'),
+ ('Instagram','https://www.instagram.com/p/example/embed','Playable embed'),
+ ('Rumble','https://rumble.com/embed/vexample/','Playable embed'),
+ ('media.ccc.de','https://media.ccc.de/v/2026-9-isochronenkarte-mit-python','Event pages refuse framing (SAMEORIGIN); search plays direct MP4 instead'),
+]
+def frame_policy(headers):
+    xfo=(headers.get('x-frame-options') or '').strip().upper()
+    if xfo.startswith('DENY') or xfo.startswith('SAMEORIGIN'):return 'blocked'
+    csp=headers.get('content-security-policy') or '';fa=None
+    for part in csp.split(';'):
+        part=part.strip()
+        if part.startswith('frame-ancestors '):fa=part.split(None,1)[1]
+    if fa is None:return 'allowed'  # per CSP spec, frame-ancestors never falls back to default-src
+    eff=fa
+    toks=eff.split()
+    if '*' in toks or any('127.0.0.1' in t or 'localhost' in t for t in toks):return 'allowed'
+    return 'blocked'
+def probe_embed(name,url,note):
+    base={'provider':name,'url':url,'note':note}
+    try:
+        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2','Range':'bytes=0-2048'})
+        with urlopen(req,timeout=8) as res:
+            hdrs={k.lower():v for k,v in res.headers.items()}
+            return {**base,'reachable':True,'status':res.status,'framePolicy':frame_policy(hdrs),'finalUrl':res.geturl()}
+    except HTTPError as e:
+        hdrs={k.lower():v for k,v in e.headers.items()} if e.headers else {}
+        return {**base,'reachable':True,'status':e.code,'framePolicy':frame_policy(hdrs),'finalUrl':url,'error':f'HTTP {e.code}'}
+    except Exception as e:
+        return {**base,'reachable':False,'status':None,'framePolicy':'unknown','finalUrl':url,'error':type(e).__name__}
+def embed_health():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:results=list(ex.map(lambda t:probe_embed(*t),EMBED_PROBES))
+    return {'providers':results,'checkedAt':datetime.now(timezone.utc).isoformat()}
+def order_instances(instances,healthy):
+    hs=set(healthy);return [u for u in instances if u in hs]+[u for u in instances if u not in hs]
+def refresh_instance_order():
+    global PIPED_INSTANCES
+    if len(PIPED_INSTANCES)<2:return
+    def ok(base):
+        try:fetch_json(base+'/search?'+urlencode({'q':'test','filter':'videos'}),retries=1);return True
+        except Exception:return False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4,len(PIPED_INSTANCES))) as ex:results=dict(zip(PIPED_INSTANCES,ex.map(ok,PIPED_INSTANCES)))
+    healthy=[u for u,v in results.items() if v]
+    if healthy:PIPED_INSTANCES=order_instances(PIPED_INSTANCES,healthy)
+    print('[OpenMedia] Piped instances:',', '.join(f"{u} ({'ok' if results.get(u) else 'down'})" for u in PIPED_INSTANCES),flush=True)
 
 def provider_catalog(configured):
     cat=[]
@@ -259,17 +582,53 @@ def provider_catalog(configured):
 
 def provider_status():
     configured={'youtube':bool(secret('YOUTUBE_API_KEY')),'vimeo':bool(secret('VIMEO_ACCESS_TOKEN')),'dailymotion':True,'peertube':True}
-    with db() as con:entries=con.execute('SELECT COUNT(*) FROM cache').fetchone()[0]
-    return {'version':VERSION,'firstRun':not VAULT.exists() and not configured['youtube'] and not configured['vimeo'],'storage':{'database':'Ready','savedItems':len(saved_state()['items'])},'cache':{'entries':entries,'ttlSeconds':TTL,'persistent':True},'providers':{k:{'ready':v} for k,v in configured.items()}}
+    with db_conn() as con:entries=con.execute('SELECT COUNT(*) FROM cache').fetchone()[0];saved=con.execute('SELECT COUNT(*) FROM items').fetchone()[0]
+    return {'version':VERSION,'firstRun':not VAULT.exists() and not configured['youtube'] and not configured['vimeo'],'storage':{'database':'Ready','savedItems':saved},'cache':{'entries':entries,'ttlSeconds':TTL,'persistent':True},'providers':{k:{'ready':v} for k,v in configured.items()}}
 class Handler(SimpleHTTPRequestHandler):
     def translate_path(self,path):
-        rel=urlparse(path).path.lstrip('/') or 'index.html';candidate=(ROOT/rel).resolve();return str(candidate if str(candidate).startswith(str(ROOT)) else ROOT/'index.html')
+        rel=urllib.parse.unquote(urlparse(path).path).lstrip('/') or 'index.html'
+        candidate=(ROOT/rel).resolve();allowed={(ROOT/f).resolve() for f in STATIC_FILES}
+        if candidate in allowed:return str(candidate)
+        if '.' in Path(rel).name:return str(ROOT/'__not_found__')
+        return str(ROOT/'index.html')
+    def end_headers(self):
+        self.send_header('Content-Security-Policy',CSP);self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','strict-origin-when-cross-origin');self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+        super().end_headers()
+    def _host_ok(self):
+        host=(self.headers.get('Host') or '').strip().lower();name=host.rsplit(':',1)[0].strip('[]') if not host.startswith('[') else host[1:].split(']',1)[0]
+        return name in LOCAL_HOSTS
+    def _origin_ok(self):
+        origin=self.headers.get('Origin')
+        if not origin:return True
+        u=urlparse(origin);return u.scheme in ('http','https') and (u.hostname or '').lower() in LOCAL_HOSTS
+    def serve_download_file(self,rel):
+        candidate=(DOWNLOADS/rel).resolve()
+        try:candidate.relative_to(DOWNLOADS.resolve())
+        except ValueError:return self.send_json({'error':'Not found'},404)
+        if not candidate.is_file():return self.send_json({'error':'File not found'},404)
+        size=candidate.stat().st_size;rng=parse_range(self.headers.get('Range'),size)
+        if rng is None:
+            self.send_response(416);self.send_header('Content-Range',f'bytes */{size}');self.send_header('Content-Length','0');return self.end_headers()
+        start,end=rng;length=end-start+1;ctype=mimetypes.guess_type(candidate.name)[0] or 'application/octet-stream'
+        self.send_response(206 if self.headers.get('Range') else 200);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(length));self.send_header('Accept-Ranges','bytes');self.send_header('Content-Disposition',f"inline; filename*=UTF-8''{urllib.parse.quote(candidate.name)}")
+        if self.headers.get('Range'):self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+        self.end_headers()
+        with candidate.open('rb') as f:
+            f.seek(start);remaining=length
+            while remaining>0:
+                chunk=f.read(min(65536,remaining))
+                if not chunk:break
+                self.wfile.write(chunk);remaining-=len(chunk)
     def send_json(self,data,status=200):
         raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(raw)
     def body(self):
-        try:return json.loads(self.rfile.read(int(self.headers.get('Content-Length','0')) or 0) or b'{}')
+        try:length=max(0,int(self.headers.get('Content-Length','0') or 0))
+        except ValueError:length=0
+        if length>MAX_BODY:return None
+        try:return json.loads(self.rfile.read(length) or b'{}')
         except Exception:return {}
     def do_GET(self):
+        if not self._host_ok():return self.send_json({'error':'Host not allowed'},403)
         u=urlparse(self.path);p=parse_qs(u.query)
         if u.path=='/api/health':return self.send_json(provider_status())
         if u.path=='/api/providers':
@@ -288,17 +647,35 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 (res,w),hit=cached('playlist:'+pid,lambda:youtube_playlist(pid));return self.send_json({'results':res,'warnings':w,'cacheHit':hit})
             except (HTTPError,URLError,TimeoutError,ValueError):return self.send_json({'error':'Playlist request failed after retries'},502)
+        if u.path=='/api/feed':
+            furl=(p.get('url') or [''])[0].strip()
+            if not furl:return self.send_json({'error':'Subscription URL is required'},400)
+            fprov=(p.get('provider') or [''])[0]
+            try:
+                data,hit=cached('feed:'+fprov+':'+furl,lambda:feed(fprov,furl));return self.send_json({**data,'cacheHit':hit})
+            except (HTTPError,URLError,TimeoutError,ValueError):return self.send_json({'provider':fprov,'results':[],'warnings':['Feed request failed — provider unreachable or unsupported'],'source':furl,'cacheHit':False},502)
+            except ET.ParseError:return self.send_json({'provider':fprov,'results':[],'warnings':['Feed request failed — provider unreachable or unsupported'],'source':furl,'cacheHit':False},502)
+        if u.path=='/api/downloads':
+            tool=download_tool();return self.send_json({'tool':{'available':tool['available'],'label':tool['label']},'jobs':list_downloads()})
+        if u.path=='/api/embed-health':
+            try:
+                data,hit=cached('embed-health',embed_health);return self.send_json({**data,'cacheHit':hit})
+            except Exception:return self.send_json({'error':'Embed health check failed'},502)
+        if u.path.startswith('/api/downloads/files/'):return self.serve_download_file(urllib.parse.unquote(u.path[len('/api/downloads/files/'):]))
         return super().do_GET()
     def do_POST(self):
+        if not self._host_ok() or not self._origin_ok():return self.send_json({'error':'Forbidden origin'},403)
+        if not (self.headers.get('Content-Type') or '').lower().startswith('application/json'):return self.send_json({'error':'Content-Type must be application/json'},415)
         u=urlparse(self.path);data=self.body()
+        if data is None:return self.send_json({'error':'Request body too large'},413)
         if u.path=='/api/state':save_state(data);return self.send_json({'saved':True})
         if u.path=='/api/progress':
             if not data.get('id'):return self.send_json({'error':'Media id is required'},400)
-            with db() as con:con.execute('INSERT OR REPLACE INTO progress VALUES(?,?,?,?)',(data['id'],float(data.get('position',0)),float(data.get('duration',0)),time.time()))
+            with db_conn() as con:con.execute('INSERT OR REPLACE INTO progress VALUES(?,?,?,?)',(data['id'],float(data.get('position',0)),float(data.get('duration',0)),time.time()))
             return self.send_json({'saved':True})
         if u.path=='/api/maintenance':
             action=data.get('action')
-            with db() as con:
+            with db_conn() as con:
                 if action=='clear-history':con.execute("DELETE FROM app_state WHERE key='history'")
                 elif action=='clear-progress':con.execute('DELETE FROM progress')
                 elif action=='clear-cache':con.execute('DELETE FROM cache')
@@ -309,9 +686,20 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:return self.send_json({'error':'Backup restore failed'},400)
         if u.path=='/api/settings':
             allowed={k:data.get(k,'') for k in ('YOUTUBE_API_KEY','VIMEO_ACCESS_TOKEN','DAILYMOTION_ACCESS_TOKEN','PEERTUBE_INSTANCE')};write_secrets(allowed);return self.send_json({'saved':True,'health':provider_status()})
+        if u.path=='/api/downloads':
+            action=data.get('action','create')
+            if action=='cancel':
+                return self.send_json({'cancelled':True}) if cancel_download(str(data.get('id',''))) else self.send_json({'error':'Download not found'},404)
+            if action=='delete':
+                return self.send_json({'deleted':True}) if delete_download(str(data.get('id',''))) else self.send_json({'error':'Download not found'},404)
+            if action!='create':return self.send_json({'error':'Unsupported download action'},400)
+            try:job=start_download(str(data.get('url','')),str(data.get('title','')))
+            except ToolUnavailable as e:return self.send_json({'error':str(e)},409)
+            except ValueError as e:return self.send_json({'error':str(e)},400)
+            return self.send_json({'job':job},201)
         return self.send_json({'error':'Not found'},404)
     def log_message(self,fmt,*args):print('[OpenMedia]',fmt%args)
 if __name__=='__main__':
-    init_db();os.chdir(ROOT);print(f'OpenMedia Lite v3.0.0 running at http://{HOST}:{PORT}')
+    init_db();os.chdir(ROOT);threading.Thread(target=refresh_instance_order,daemon=True).start();print(f'OpenMedia Lite v{VERSION} running at http://{HOST}:{PORT}')
     try:ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
     except KeyboardInterrupt:pass

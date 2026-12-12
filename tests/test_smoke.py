@@ -1,5 +1,6 @@
 import json, os, shutil, subprocess, tempfile, time, unittest
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parents[1]
 class OpenMediaSmokeTests(unittest.TestCase):
@@ -14,8 +15,13 @@ class OpenMediaSmokeTests(unittest.TestCase):
     def post(self,path,data):
         req=Request(f'http://127.0.0.1:{self.port}'+path,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'},method='POST')
         return json.load(urlopen(req,timeout=5))
+    def raw_status(self,path,method='GET',data=None,headers=None):
+        req=Request(f'http://127.0.0.1:{self.port}'+path,data=data,headers=headers or {},method=method)
+        try:
+            with urlopen(req,timeout=5) as r:r.read();return r.status
+        except HTTPError as e:e.read();return e.code
     def test_health(self):
-        data=self.get('/api/health');self.assertEqual(data['version'],'3.0.0');self.assertTrue(data['cache']['persistent'])
+        data=self.get('/api/health');self.assertEqual(data['version'],'3.2.0');self.assertTrue(data['cache']['persistent'])
     def test_state_and_progress(self):
         item={'id':'Smoke:video:1','name':'Smoke item','type':'video','source':'Smoke','sourceUrl':'https://example.invalid','favorite':False,'library':'Tests'}
         self.post('/api/state',{'libraries':['Tests'],'items':[item]});self.post('/api/progress',{'id':item['id'],'position':12,'duration':60})
@@ -25,8 +31,8 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',payload);data=self.get('/api/state')
         self.assertEqual(data['queue'],['Smoke:video:1']);self.assertEqual(data['history'][0]['playedAt'],123);self.assertEqual(data['preferences']['repeatMode'],'all')
     def test_backup_diagnostics_and_restore(self):
-        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.0.0');self.assertIn('state',backup)
-        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.0.0');self.assertIn('databaseBytes',diagnostics)
+        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.2.0');self.assertIn('state',backup)
+        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.2.0');self.assertIn('databaseBytes',diagnostics)
         restored=self.post('/api/restore',{'state':{'libraries':['Restored'],'items':[],'progress':{},'queue':[],'history':[],'preferences':{}}})
         self.assertTrue(restored['restored']);self.assertIn('Restored',restored['state']['libraries'])
     def test_authoritative_deletion_and_maintenance(self):
@@ -51,11 +57,49 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',{'items':[item],'libraries':[],'preferences':prefs,'replaceItems':True,'replaceLibraries':True})
         state=self.get('/api/state');self.assertEqual(state['preferences']['bookmarks'][0]['position'],33.5);self.assertEqual(state['preferences']['lastSession']['itemId'],'Recover:video:1')
     def test_provider_catalog(self):
-        data=self.get('/api/providers');self.assertEqual(data['version'],'3.0.0')
+        data=self.get('/api/providers');self.assertEqual(data['version'],'3.2.0')
         ids=[p['id'] for p in data['providers']]
         for expected in ('youtube','vimeo','dailymotion','peertube','soundcloud','twitch','tiktok','reddit','bilibili','rumble','odysee','archive','ccc','kick','niconico','piped'):
             self.assertIn(expected,ids)
         yt=next(p for p in data['providers'] if p['id']=='youtube')
         self.assertTrue(yt['keyless']);self.assertIn('apiConsole',yt);self.assertIn('signIn',yt)
+    def test_static_allowlist_blocks_code_and_data(self):
+        for path in ('/server.py','/data/openmedia.db','/data/.vault-key','/tests/test_smoke.py','/docs/MARKET-AUDIT.md'):
+            self.assertEqual(self.raw_status(path),404,path)
+        self.assertEqual(self.raw_status('/'),200);self.assertEqual(self.raw_status('/icons/icon-192.png'),200)
+    def test_host_and_origin_guards(self):
+        self.assertEqual(self.raw_status('/api/backup',headers={'Host':'evil.example'}),403)
+        body=json.dumps({'items':[]}).encode()
+        self.assertEqual(self.raw_status('/api/state','POST',body,{'Content-Type':'application/json','Origin':'https://evil.example'}),403)
+        self.assertEqual(self.raw_status('/api/state','POST',body,{'Content-Type':'text/plain'}),415)
+    def test_search_provider_validation_and_paste_only(self):
+        self.assertEqual(self.raw_status('/api/search?q=x&provider=nope'),400)
+        data=self.get('/api/search?q=test&provider=odysee');self.assertEqual(data['results'],[]);self.assertTrue(any('paste-link only' in w for w in data['warnings']))
+    def test_feed_requires_url(self):
+        self.assertEqual(self.raw_status('/api/feed'),400)
+    def test_security_headers_present(self):
+        req=Request(f'http://127.0.0.1:{self.port}/')
+        with urlopen(req,timeout=5) as r:
+            self.assertIn('default-src',r.headers.get('Content-Security-Policy',''));self.assertEqual(r.headers.get('X-Content-Type-Options'),'nosniff')
+    def test_downloads_status_and_validation(self):
+        data=self.get('/api/downloads');self.assertIsInstance(data['tool']['available'],bool);self.assertIsInstance(data['jobs'],list)
+        # invalid / private URLs are rejected before any tool/network use
+        for bad in ('not-a-url','ftp://example.com/x.mp4','http://127.0.0.1/movie.mp4','http://169.254.169.254/latest/meta-data','https://user:pass@example.com/x.mp4'):
+            req=Request(f'http://127.0.0.1:{self.port}/api/downloads',data=json.dumps({'url':bad}).encode(),headers={'Content-Type':'application/json'},method='POST')
+            try:
+                urlopen(req,timeout=5);self.fail(bad)
+            except HTTPError as e:self.assertEqual(e.code,400,bad);e.read()
+        self.assertEqual(self.raw_status('/api/downloads/files/%2e%2e%2fserver.py'),404)
+        self.assertEqual(self.raw_status('/api/downloads/files/nope.mp4'),404)
+    def test_download_cancel_delete_unknown(self):
+        for action in ('cancel','delete'):
+            req=Request(f'http://127.0.0.1:{self.port}/api/downloads',data=json.dumps({'action':action,'id':'does-not-exist'}).encode(),headers={'Content-Type':'application/json'},method='POST')
+            try:
+                urlopen(req,timeout=5);self.fail(action)
+            except HTTPError as e:self.assertEqual(e.code,404,action);e.read()
+    def test_version_consistency(self):
+        self.assertIn('v3.2.0',(ROOT/'sw.js').read_text(encoding='utf-8'))
+        manifest=json.loads((ROOT/'manifest.webmanifest').read_text(encoding='utf-8'));self.assertEqual(manifest['version'],'3.2.0');self.assertTrue(manifest['icons'])
+        self.assertIn('3.2',(ROOT/'index.html').read_text(encoding='utf-8'))
 
 if __name__=='__main__':unittest.main()

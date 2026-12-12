@@ -1,31 +1,30 @@
-# OpenMedia Lite v3.0.0 — Connected & Complete
+# OpenMedia Lite v3.2.0 — Offline & Playback
 
-The 3.0 milestone of the local-first, API-optional Browser Hub adds a full provider catalog for the web's top video sites, keyless search paths, one-click "Connect accounts" onboarding, and a modern visual rebuild — while preserving the complete 2.x feature set and local-first guarantees.
+The 3.2 milestone adds **optional offline saves via a user-installed yt-dlp sidecar**, an **embed-health diagnostic** that tells you which providers refuse in-app framing, **health-ordered Piped instances**, **per-provider playback-speed memory**, and **chapter markers** parsed from descriptions — on top of 3.1’s subscription feeds and security hardening.
 
-## Added in 3.0
+## Added in 3.2
 
-- **Provider catalog (18 sites)** served by `/api/providers`: YouTube, Vimeo, Dailymotion, PeerTube, SoundCloud, Twitch, TikTok, Reddit, Bilibili, Rumble, Odysee, Internet Archive, media.ccc.de, Kick, Niconico, X (Twitter), Instagram, Piped/Invidious
-- **Keyless search everywhere possible**: YouTube via Piped federation (API key optional upgrade), Dailymotion public API, PeerTube federated search, Internet Archive advancedsearch, media.ccc.de frab API, LBRY/Odysee claim_search
-- **Connect accounts dialog** — per-provider sign-in (opens on the provider's own site in the hub; OpenMedia never sees passwords), direct deep-links to each API console, "Keyless / Ready / Needs key" badges, capability tags, docs links
-- **Rich link paste support**: embed templates for Twitch (channels & VODs & clips), TikTok, Reddit, Bilibili, Odysee, archive.org, Niconico, Kick, X/Twitter, Instagram
-- **Modern UI layer**: design tokens, ambient gradient backdrop, gradient accent system, pill search, glass sticky header, provider strip with branded marks and capability badges, focus-visible rings, refined cards, dialog animations, custom scrollbars
-- **Provider filter chips** for every catalog site in both the Browser Hub (scrollable branded strip) and API Discovery
-- Version bump → 3.0.0 across server, service worker cache, manifest, README, and tests
+- **Offline saves (yt-dlp sidecar)** — press ⬇ in the player bar (or open “Offline saves” in the sidebar). OpenMedia never downloads anything you don’t start: it calls your `yt-dlp` (PATH executable or Python module) with an argv list (no shell), capped at 2 concurrent jobs, and tracks each job in SQLite with progress. Install once with `pip install yt-dlp` (or `brew install yt-dlp`), restart OpenMedia. Files live in `data/downloads/<job>/` on this device, stream back with HTTP Range (seekable), can be played as “Downloaded” library items, cancelled, or deleted. URL validation rejects private/loopback/link-local targets and credentialed URLs. Only save content you’re permitted to keep.
+- **Embed-health diagnostics** (Diagnostics → “Check embed health”) — probes all 16 embed origins live and classifies framing from their actual `X-Frame-Options` / CSP `frame-ancestors` headers. Verified Dec 2026: YouTube/Vimeo/TikTok/Instagram/Twitch/Bilibili/Odysee/Niconico/Kick allow framing; **Reddit post pages and media.ccc.de event pages send `SAMEORIGIN`** (blocked — those items fall back to Open externally; ccc search results instead play via direct MP4, see below); X depends on the third-party Twitframe intermediary.
+- **Piped instance health-ordering** — on startup a background probe checks configured instances and reorders live ones first (diagnostics lists the order). Dead instances no longer silently break keyless YouTube search; `OPENMEDIA_PIPED` still overrides.
+- **Per-provider playback speed** — the speed selector is remembered per source (YouTube, PeerTube, local files, …) in preferences, on top of the global default.
+- **Chapter markers** — timestamps in a description (`12:07 Outro`, `1:05:30 Deep dive`) render as a seek strip under the player for native media and YouTube embeds.
+- **Media Session position** — lockscreen/OS seek bar reflects live position/duration/rate for native playback.
+- **media.ccc.de search fixed** — the frab API moved identity/links from recordings to events (old code produced `/v/None` URLs). Search now returns event pages as source links and plays the direct MP4 recording natively (event pages refuse framing). All five keyless providers (YouTube, Dailymotion, PeerTube, Internet Archive, media.ccc.de) verified live with 12 results each.
+- Tests: 33 (download URL validation, argv safety, Range parsing, frame-policy classification, instance ordering, endpoint guards).
 
-## Roadmap (see docs/MARKET-AUDIT.md)
+## Retained from 3.1 / 3.0
 
-- **3.1 Follow**: keyless subscription auto-refresh (Piped/Invidious/PeerTube feeds), new-episodes inbox, unread badges
-- **3.2 Offline & Playback**: optional yt-dlp sidecar for permitted offline saves, Media Session/lockscreen controls, picture-in-picture
-- **3.3 Sync & Share**: optional E2E-encrypted sync (WebDAV/S3), share links, collaborative playlists, OAuth device flows for Google/YouTube and Twitch with user-supplied client IDs
-- **3.4 Intelligence**: on-device "more like this", cross-provider smart dedupe, auto-tagging, weekly digest
+- **Follow**: keyless subscription feeds (YouTube via Piped+RSS, PeerTube, Internet Archive), New Episodes inbox with unread badges
+- **Hardening**: static allowlist, Host/Origin guards, CSP + security headers, body limits, git-ignored runtime data
+- Provider catalog (18 sites) at `/api/providers`, Connect Accounts dialog, encrypted local vault (keys optional)
+- Browser Hub, local files/folder import/drag & drop/paste-to-add, playlists, libraries, smart collections, tags, ratings, notes, reminders, bookmarks, Watch Later, history, Continue Watching, queue/shuffle/repeat, session recovery, focus/listening modes, recommendation rail, Surprise Me, backups, import preview, maintenance, command palette, accessibility controls, installable PWA
 
-## Retained
+## Roadmap (see docs/ROADMAP.md)
 
-- Browser Hub and optional structured API discovery with encrypted local vault
-- Local files, folder import, drag & drop, paste-to-add, direct URLs
-- Playlists, libraries, smart collections, tags, ratings, notes, reminders, subscriptions
-- Watch Later, history, Continue Watching, persistent queue, shuffle/repeat, timestamp bookmarks, session recovery, focus/listening modes
-- Backups, import preview, maintenance tools, command palette, accessibility controls, PWA caching
+- **3.3 Sync & Share**: optional E2E-encrypted sync (user-supplied WebDAV/S3), share links, collaborative playlists, OAuth device flows with user-supplied client IDs (prerequisite: vetted AEAD vault)
+- **3.4 Intelligence**: on-device “more like this”, cross-provider smart dedupe, auto-tagging, weekly digest
+- **4.0 Platform**: packaged desktop builds with signing/auto-update, modularized frontend, instance auto-discovery, DB migrations/pagination
 
 ## Run and test
 
@@ -33,6 +32,8 @@ Run `run_windows.bat` or `sh run_mac_linux.sh`, then open `http://127.0.0.1:8080
 
 Run tests with `python -m unittest discover -s tests`.
 
+Note: state-changing API calls require `Content-Type: application/json`; offline saves additionally require yt-dlp installed (see above) — everything else works without it.
+
 ## USP
 
-**One local-first library for local files and the top video sites of the web — no account required, keys optional, data portable.** Details and the full competitive analysis live in `docs/MARKET-AUDIT.md`.
+**One local-first library for local files and the top video sites of the web — no account required, keys optional, data portable.** Details: `docs/MARKET-AUDIT.md` (market, Nov 2026 snapshot); engineering audit + forward roadmap: `docs/ROADMAP.md`.
