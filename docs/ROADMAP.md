@@ -59,9 +59,9 @@ Residuals:
 - **OAuth device flows** (YouTube/Twitch with user-supplied client IDs) — passwords still never touch OpenMedia.
 - **Vault key rotation / export-recovery UX**; merge-based conflict resolution (today: pull-or-overwrite, no silent merges — deliberately conservative).
 
-### 3.4 — Intelligence (on-device only)
-- “More like this” v2: blend the current tag/source/rating heuristic with TF-IDF over titles/descriptions (pure stdlib/JS, no network).
-- Cross-provider dedupe v2 (same video mirrored across YouTube/Odysee/Archive by id/title/duration), auto-tag suggestions, weekly digest (private, generated locally, exportable).
+### 3.4 — Intelligence (shipped in 3.4.0, on-device only)
+Shipped: text-token-aware “more like this” (stopword-filtered title/description overlap blended into the existing heuristic, re-ranking the top-50 pool); cross-provider dedupe in Maintenance (normalized title + duration spread ≤3s, alongside exact-URL groups); tag suggestions in the details dialog (library vocabulary matched against title/description); weekly digest appended to Usage insights (plays/provider this week, unread feed episodes, top Watch Later, in-progress count). Pure-function JS units (tokeniser, digest) are covered by Node-executed tests when Node is present.
+Residuals: TF-IDF proper (IDF weighting) or embeddings for reco v3; dedupe needs a merge-review UI for non-exact matches (today Maintenance merges by group — review the group list first); auto-tag from scratch (non-library vocabulary) and digest export.
 
 ### 4.0 — Platform & maintainability
 - Package as a signed desktop app (Tauri preferred for size; Electron fallback) with auto-update; keep the zero-dependency `python server.py` path as the portable fallback.

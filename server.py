@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parent; DATA=Path(os.getenv('OPENMEDIA_DATA', ROOT/'data')); DATA.mkdir(exist_ok=True); STARTED=time.time()
 HOST='127.0.0.1'; PORT=int(os.getenv('OPENMEDIA_PORT','8080')); DB=DATA/'openmedia.db'; VAULT=DATA/'provider-secrets.json'; KEY=DATA/'.vault-key'; TTL=600
 DOWNLOADS=DATA/'downloads'; DOWNLOADS.mkdir(exist_ok=True)
-VERSION='3.3.0'
+VERSION='3.4.0'
 MAX_BODY=25*1024*1024
 STATIC_FILES={'index.html','styles.css','app.js','sw.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'}
 LOCAL_HOSTS={'127.0.0.1','localhost','::1'}
@@ -104,7 +104,7 @@ def fetch_json(url,headers=None,retries=3):
     last=None
     for attempt in range(retries):
         try:
-            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})})
+            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})})
             with urlopen(req,timeout=15) as res:return json.loads(res.read().decode())
         except (HTTPError,URLError,TimeoutError) as e:
             last=e
@@ -112,7 +112,7 @@ def fetch_json(url,headers=None,retries=3):
             time.sleep(.35*(2**attempt))
     raise last
 def fetch_text(url,headers=None,timeout=15):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})})
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})})
     with urlopen(req,timeout=timeout) as res:return res.read()
 def cached(key,fn):
     with db_conn() as con:
@@ -582,7 +582,7 @@ def frame_policy(headers):
 def probe_embed(name,url,note):
     base={'provider':name,'url':url,'note':note}
     try:
-        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3','Range':'bytes=0-2048'})
+        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4','Range':'bytes=0-2048'})
         with urlopen(req,timeout=8) as res:
             hdrs={k.lower():v for k,v in res.headers.items()}
             return {**base,'reachable':True,'status':res.status,'framePolicy':frame_policy(hdrs),'finalUrl':res.geturl()}
@@ -637,7 +637,7 @@ def require_sync_target():
     if u.scheme not in ('http','https') or not u.hostname:raise ValueError('Set a valid http(s) sync URL in Sync & share setup first')
     return cfg,url
 def webdav_request(method,url,cfg,body=None,headers=None):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})},method=method,data=body)
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})},method=method,data=body)
     if cfg.get('username'):
         creds=base64.b64encode(f"{cfg['username']}:{secret('SYNC_PASSWORD')}".encode()).decode();req.add_header('Authorization',f'Basic {creds}')
     with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()

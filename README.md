@@ -1,6 +1,16 @@
-# OpenMedia Lite v3.3.0 — Sync & Share
+# OpenMedia Lite v3.4.0 — Intelligence
 
-The 3.3 milestone adds **end-to-end encrypted sync to your own WebDAV space** (Nextcloud, NAS, any WebDAV host) — your passphrase encrypts the library before upload, the remote only sees ciphertext, and the passphrase is never stored. It also upgrades the credential vault to **v2 AEAD** (AES-256-GCM when the `cryptography` library is present, HKDF-separated HMAC-CTR fallback otherwise; v1 vaults remain readable). Everything from 3.2/3.1 is retained.
+The 3.4 milestone adds **on-device intelligence** — text-aware recommendations, cross-provider duplicate detection, tag suggestions, and a weekly digest. Everything is computed locally from your own library; nothing is sent anywhere. It builds on 3.3’s encrypted WebDAV sync + vault v2, 3.2’s offline saves, and 3.1’s feeds/hardening, all retained below.
+
+## Added in 3.4
+
+- **Text-aware “Because you watched”** — the existing tag/source/rating heuristic now also scores title/description token overlap with your recent seeds (stopword-filtered), so recommendations follow topics, not just providers.
+- **Cross-provider dedupe** — Library maintenance now also groups likely mirrors of the same video across providers (normalized title + durations within 3 seconds), in addition to exact-URL duplicates.
+- **Tag suggestions** — the details dialog suggests tags already used elsewhere in your library that match the item’s title/description; one click appends them.
+- **Weekly digest** — the Usage insights dialog ends with a digest: plays this week + top provider, unread new episodes, top-rated Watch Later, items still in progress.
+- Tests: 44 — including Node-executed unit tests for the JS tokeniser and digest logic (skipped when Node is absent).
+
+## Retained from 3.3 / 3.2 / 3.1 / 3.0
 
 ## Added in 3.3
 
@@ -35,8 +45,7 @@ The 3.3 milestone adds **end-to-end encrypted sync to your own WebDAV space** (N
 ## Roadmap (see docs/ROADMAP.md)
 
 - **3.3 residuals**: S3 target (SigV4), share-link snapshots, collaborative playlists, OAuth device flows with user-supplied client IDs — WebDAV sync + AEAD vault (the prerequisites) shipped in 3.3.0
-- **3.4 Intelligence**: on-device “more like this”, cross-provider smart dedupe, auto-tagging, weekly digest
-- **4.0 Platform**: packaged desktop builds with signing/auto-update, modularized frontend, instance auto-discovery, DB migrations/pagination
+- **4.0 Platform**: packaged desktop builds with signing/auto-update, modularized frontend, instance auto-discovery, DB migrations/pagination, TF-IDF/embeddings-based reco v3, merge-based sync conflicts
 
 ## Run and test
 
