@@ -67,11 +67,13 @@ Residuals:
 Shipped: text-token-aware “more like this” (stopword-filtered title/description overlap blended into the existing heuristic, re-ranking the top-50 pool); cross-provider dedupe in Maintenance (normalized title + duration spread ≤3s, alongside exact-URL groups); tag suggestions in the details dialog (library vocabulary matched against title/description); weekly digest appended to Usage insights (plays/provider this week, unread feed episodes, top Watch Later, in-progress count). Pure-function JS units (tokeniser, digest) are covered by Node-executed tests when Node is present.
 Residuals: TF-IDF proper (IDF weighting) or embeddings for reco v3; dedupe needs a merge-review UI for non-exact matches (today Maintenance merges by group — review the group list first); auto-tag from scratch (non-library vocabulary) and digest export.
 
-### 4.0 — Platform & maintainability
-- Package as a signed desktop app (Tauri preferred for size; Electron fallback) with auto-update; keep the zero-dependency `python server.py` path as the portable fallback.
+### 4.0 — Platform & maintainability (3.6.0 groundwork shipped; packaging pending a toolchain decision)
+Shipped in 3.6.0: formal `schema_version` stamping (`PRAGMA user_version`) with indexes on `items(updated|library)`, `downloads(created)`, `cache(created)`; a release packager producing app-files-only zips (runtime data excluded by allowlist + test); GitHub Actions CI (Python 3.10–3.13 × Node 20, full suite + syntax check — also covers the no-`cryptography` fallback path).
+Remaining:
+- Package as a signed desktop app (Tauri preferred for size; Electron fallback) with auto-update; keep the zero-dependency `python server.py` path as the portable fallback. Needs a toolchain/signing decision from the maintainer.
 - Split `app.js` into ES modules with a real build step + linter/formatter in CI; format `index.html`; move version to a single source (`VERSION` in server, injected into manifest/SW at startup or asserted by test — test already guards drift).
-- Data layer: add `schema_version` + migrations, indexes on `items(library, updated)`, paginated state sync (today every save uploads the whole library — fine ≤10⁴ items, a ceiling beyond).
-- Auto-discovery of healthy Piped/Invidious instances (fetched, probed, cached instance list; user pins still win).
+- Paginated state sync (today every save uploads the whole library — fine ≤10⁴ items, a ceiling beyond), building on the 3.6 indexes/`user_version` migration hook.
+- Auto-discovery of healthy Piped/Invidious instances from an external list: probed Dec 2026 — `piped.video` serves a JS app (no JSON list endpoint found), so this stays on the built-in candidate pool + startup health-ordering (3.2) until a maintained list source exists.
 
 ### Non-goals (reaffirmed)
 Hosting/transcoding (Kodi/Plex territory), DRM circumvention, credential harvesting, scraping against provider terms, phone-home analytics. The USP stays: *one local-first library for local files and the top video sites of the web — no account required, keys optional, data portable.*

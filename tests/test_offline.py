@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, importlib.util, json, os, tempfile, unittest
+import base64, hashlib, hmac, importlib.util, json, os, pathlib, tempfile, unittest
 from pathlib import Path
 
 os.environ['OPENMEDIA_DATA'] = tempfile.mkdtemp(prefix='openmedia-offline-')
@@ -164,6 +164,28 @@ class SharesAndRotateTests(unittest.TestCase):
         self.assertTrue(result['rotated'])
         self.assertNotEqual(server.KEY.read_bytes(), before)
         self.assertEqual(server.read_secrets().get('ROTATE_TEST_KEY'), 'keep-me')
+
+
+class SchemaAndPackagerTests(unittest.TestCase):
+    def test_schema_version_and_indexes(self):
+        with server.db_conn() as con:
+            version = con.execute('PRAGMA user_version').fetchone()[0]
+            indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertEqual(version, server.SCHEMA_VERSION)
+        self.assertTrue({'idx_items_updated', 'idx_items_library', 'idx_downloads_created', 'idx_cache_created'} <= indexes, indexes)
+
+    def test_release_packager_excludes_runtime_data(self):
+        import importlib.util as iu, zipfile
+        spec = iu.spec_from_file_location('package_release', ROOT / 'package_release.py')
+        mod = iu.module_from_spec(spec); spec.loader.exec_module(mod)
+        out = pathlib.Path(tempfile.mkdtemp()) / 'release.zip'
+        path, entries = mod.build(out)
+        self.assertTrue(path.is_file())
+        self.assertTrue(entries)
+        self.assertIn('openmedia/server.py', entries)
+        self.assertFalse(any(e.endswith(('.db', '.db-wal', '.db-shm')) or '.vault-key' in e or 'provider-secrets' in e for e in entries), entries)
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual(sorted(z.namelist()), sorted(entries))
 
 
 if __name__ == '__main__':

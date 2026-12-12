@@ -15,7 +15,8 @@ from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parent; DATA=Path(os.getenv('OPENMEDIA_DATA', ROOT/'data')); DATA.mkdir(exist_ok=True); STARTED=time.time()
 HOST='127.0.0.1'; PORT=int(os.getenv('OPENMEDIA_PORT','8080')); DB=DATA/'openmedia.db'; VAULT=DATA/'provider-secrets.json'; KEY=DATA/'.vault-key'; TTL=600
 DOWNLOADS=DATA/'downloads'; DOWNLOADS.mkdir(exist_ok=True)
-VERSION='3.5.0'
+VERSION='3.6.0'
+SCHEMA_VERSION=1  # bump + add a migration step below when table shapes change
 MAX_BODY=25*1024*1024
 STATIC_FILES={'index.html','styles.css','app.js','sw.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'}
 LOCAL_HOSTS={'127.0.0.1','localhost','::1'}
@@ -31,7 +32,14 @@ def db():
     CREATE TABLE IF NOT EXISTS app_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY,url TEXT NOT NULL,title TEXT DEFAULT '',status TEXT NOT NULL,file TEXT DEFAULT '',size INTEGER DEFAULT 0,progress REAL DEFAULT 0,error TEXT DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS shares(token TEXT PRIMARY KEY,name TEXT DEFAULT '',created REAL NOT NULL,payload TEXT NOT NULL);
-    ''');return con
+    CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated);
+    CREATE INDEX IF NOT EXISTS idx_items_library ON items(library);
+    CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created);
+    CREATE INDEX IF NOT EXISTS idx_cache_created ON cache(created);
+    ''')
+    version=con.execute('PRAGMA user_version').fetchone()[0]
+    if version<SCHEMA_VERSION:con.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+    return con
 @contextmanager
 def db_conn():
     con=db()
@@ -105,7 +113,7 @@ def fetch_json(url,headers=None,retries=3):
     last=None
     for attempt in range(retries):
         try:
-            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})})
+            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.6',**(headers or {})})
             with urlopen(req,timeout=15) as res:return json.loads(res.read().decode())
         except (HTTPError,URLError,TimeoutError) as e:
             last=e
@@ -113,7 +121,7 @@ def fetch_json(url,headers=None,retries=3):
             time.sleep(.35*(2**attempt))
     raise last
 def fetch_text(url,headers=None,timeout=15):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})})
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.6',**(headers or {})})
     with urlopen(req,timeout=timeout) as res:return res.read()
 def cached(key,fn):
     with db_conn() as con:
@@ -592,7 +600,7 @@ def frame_policy(headers):
 def probe_embed(name,url,note):
     base={'provider':name,'url':url,'note':note}
     try:
-        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5','Range':'bytes=0-2048'})
+        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.6','Range':'bytes=0-2048'})
         with urlopen(req,timeout=8) as res:
             hdrs={k.lower():v for k,v in res.headers.items()}
             return {**base,'reachable':True,'status':res.status,'framePolicy':frame_policy(hdrs),'finalUrl':res.geturl()}
@@ -647,7 +655,7 @@ def require_sync_target():
     if u.scheme not in ('http','https') or not u.hostname:raise ValueError('Set a valid http(s) sync URL in Sync & share setup first')
     return cfg,url
 def webdav_request(method,url,cfg,body=None,headers=None):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})},method=method,data=body)
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.6',**(headers or {})},method=method,data=body)
     if cfg.get('username'):
         creds=base64.b64encode(f"{cfg['username']}:{secret('SYNC_PASSWORD')}".encode()).decode();req.add_header('Authorization',f'Basic {creds}')
     with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()
@@ -686,7 +694,7 @@ def s3_auth_headers(method,url,access_key,secret_key,region,body,now):
     return {**hdrs,'Authorization':f'AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}'}
 def s3_request(method,url,cfg,body=None,headers=None):
     hdrs=s3_auth_headers(method,url,cfg.get('accessKey') or cfg.get('username') or '',secret('SYNC_PASSWORD'),cfg.get('region') or 'us-east-1',body,datetime.now(timezone.utc))
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**hdrs,**(headers or {})},method=method,data=body)
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.6',**hdrs,**(headers or {})},method=method,data=body)
     with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()
 def sync_request(method,url,cfg,body=None,headers=None):
     if cfg.get('transport')=='s3':return s3_request(method,url,cfg,body,headers)

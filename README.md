@@ -1,8 +1,15 @@
-# OpenMedia Lite v3.5.0 — Complete the connections
+# OpenMedia Lite v3.6.0 — Platform groundwork
 
-The 3.5 milestone closes the remaining roadmap residuals: **S3-compatible sync transport** (SigV4), **merge-based sync apply**, **share snapshots**, **vault key rotation**, **pasted media.ccc.de link resolving** to direct playback, and **Reddit/X widget embeds** replacing the old blocked/thrird-party iframe hacks. Intelligence (3.4), encrypted WebDAV sync + vault v2 (3.3), offline saves (3.2), and feeds/hardening (3.1) are all retained.
+The 3.6 milestone lays the 4.0 foundation without breaking the zero-dependency promise: **formal DB schema versioning with indexes**, a **release packager** (`python package_release.py` → `dist/openmedia-lite-3.6.0.zip` with app files only, never your library/vault), and **CI** (GitHub Actions: Python 3.10–3.13 + Node test matrix). All features from 3.5–3.1 are retained.
 
-## Added in 3.5
+## Added in 3.6
+
+- **Schema versioning** — `PRAGMA user_version` is now stamped (`SCHEMA_VERSION`) on every DB open, with indexes on `items(updated|library)`, `downloads(created)`, and `cache(created)` so library state loads and maintenance counts stay fast as libraries grow.
+- **Release packager** — `package_release.py` builds a distributable zip from an explicit app-file allowlist (server, frontend, docs, icons, launchers). Runtime data — the database, your vault key, and saved secrets — can never be packed (asserted in tests).
+- **CI** — `.github/workflows/tests.yml` runs the full suite (and `node --check app.js`) on Python 3.10–3.13 × Node 20 for every push/PR. This also exercises the stdlib HMAC vault path on runners without `cryptography`.
+- Tests: 52.
+
+## Retained from 3.5
 
 - **S3 sync transport** — the Sync & share dialog gains a WebDAV/S3 switch: full object URL + access key + region + secret (vault-stored), signed with AWS SigV4 from the stdlib (host, `x-amz-date`, `x-amz-content-sha256`). Same encrypted blob, conflict guard, and preview flow as WebDAV.
 - **Merge sync apply** — after Pull preview, “Merge with remote” unions items by id (remote wins duplicates), libraries, queue, history (latest per item), progress (newest `updated`), subscriptions (by URL), playlists (by name, items unioned), reminders/bookmarks (by id) — still backed by a pre-sync backup file.
@@ -62,6 +69,8 @@ The 3.5 milestone closes the remaining roadmap residuals: **S3-compatible sync t
 Run `run_windows.bat` or `sh run_mac_linux.sh`, then open `http://127.0.0.1:8080`.
 
 Run tests with `python -m unittest discover -s tests`.
+
+Build a shareable release zip (app files only, never your data) with `python package_release.py`.
 
 Note: state-changing API calls require `Content-Type: application/json`; offline saves additionally require yt-dlp installed (see 3.2), and AES-GCM vault/sync payloads require the `cryptography` package if your vault/sync file was written by a machine that had it (`pip install cryptography`) — the stdlib fallback covers machines without it. Everything else works with zero dependencies.
 
