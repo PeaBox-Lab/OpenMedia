@@ -1,6 +1,20 @@
-# OpenMedia Lite v3.2.0 — Offline & Playback
+# OpenMedia Lite v3.3.0 — Sync & Share
 
-The 3.2 milestone adds **optional offline saves via a user-installed yt-dlp sidecar**, an **embed-health diagnostic** that tells you which providers refuse in-app framing, **health-ordered Piped instances**, **per-provider playback-speed memory**, and **chapter markers** parsed from descriptions — on top of 3.1’s subscription feeds and security hardening.
+The 3.3 milestone adds **end-to-end encrypted sync to your own WebDAV space** (Nextcloud, NAS, any WebDAV host) — your passphrase encrypts the library before upload, the remote only sees ciphertext, and the passphrase is never stored. It also upgrades the credential vault to **v2 AEAD** (AES-256-GCM when the `cryptography` library is present, HKDF-separated HMAC-CTR fallback otherwise; v1 vaults remain readable). Everything from 3.2/3.1 is retained.
+
+## Added in 3.3
+
+- **Sync & share dialog** (sidebar ⇄, or command palette) — set a full WebDAV file URL + username/password (stored in the encrypted vault, never shown back), then:
+  - **Push now** uploads the encrypted library (`PBKDF2-HMAC-SHA256`, 600k iterations → AEAD cipher; plaintext SHA-256 verified on decrypt).
+  - **Pull preview** decrypts server-side in memory and shows counts (items/libraries/queue/history + push timestamp/app version) before you commit to anything.
+  - **Replace local with remote** first writes a pre-sync backup to `data/backups/pre-sync-<ts>.json`, then restores.
+  - **Conflict guard**: if the remote file’s ETag changed since your last sync, push stops with an explanation until you pull or explicitly overwrite.
+  - The sync **passphrase is asked for on every operation and never stored** — losing it means the remote blob is unrecoverable (by design).
+- **Vault v2** — versioned tokens (`v2gcm.` AES-256-GCM via `cryptography` if installed, else `v2hmac.` HKDF-separated encrypt-then-MAC from the stdlib). Legacy v1 vault files decrypt transparently and are rewritten as v2 on next save. Sync payloads written with the fallback remain readable on AES-GCM machines and vice versa (AES-GCM payloads need the library to read).
+- Diagnostics now reports whether sync is configured; status endpoint never returns the WebDAV password.
+- Tests: 42 (vault v1-compat + v2 round-trip + HMAC fallback forced, sync encrypt/decrypt, wrong-passphrase and tamper rejection, endpoint guards).
+
+## Retained from 3.2 / 3.1 / 3.0
 
 ## Added in 3.2
 
@@ -13,8 +27,6 @@ The 3.2 milestone adds **optional offline saves via a user-installed yt-dlp side
 - **media.ccc.de search fixed** — the frab API moved identity/links from recordings to events (old code produced `/v/None` URLs). Search now returns event pages as source links and plays the direct MP4 recording natively (event pages refuse framing). All five keyless providers (YouTube, Dailymotion, PeerTube, Internet Archive, media.ccc.de) verified live with 12 results each.
 - Tests: 33 (download URL validation, argv safety, Range parsing, frame-policy classification, instance ordering, endpoint guards).
 
-## Retained from 3.1 / 3.0
-
 - **Follow**: keyless subscription feeds (YouTube via Piped+RSS, PeerTube, Internet Archive), New Episodes inbox with unread badges
 - **Hardening**: static allowlist, Host/Origin guards, CSP + security headers, body limits, git-ignored runtime data
 - Provider catalog (18 sites) at `/api/providers`, Connect Accounts dialog, encrypted local vault (keys optional)
@@ -22,7 +34,7 @@ The 3.2 milestone adds **optional offline saves via a user-installed yt-dlp side
 
 ## Roadmap (see docs/ROADMAP.md)
 
-- **3.3 Sync & Share**: optional E2E-encrypted sync (user-supplied WebDAV/S3), share links, collaborative playlists, OAuth device flows with user-supplied client IDs (prerequisite: vetted AEAD vault)
+- **3.3 residuals**: S3 target (SigV4), share-link snapshots, collaborative playlists, OAuth device flows with user-supplied client IDs — WebDAV sync + AEAD vault (the prerequisites) shipped in 3.3.0
 - **3.4 Intelligence**: on-device “more like this”, cross-provider smart dedupe, auto-tagging, weekly digest
 - **4.0 Platform**: packaged desktop builds with signing/auto-update, modularized frontend, instance auto-discovery, DB migrations/pagination
 
@@ -32,7 +44,7 @@ Run `run_windows.bat` or `sh run_mac_linux.sh`, then open `http://127.0.0.1:8080
 
 Run tests with `python -m unittest discover -s tests`.
 
-Note: state-changing API calls require `Content-Type: application/json`; offline saves additionally require yt-dlp installed (see above) — everything else works without it.
+Note: state-changing API calls require `Content-Type: application/json`; offline saves additionally require yt-dlp installed (see 3.2), and AES-GCM vault/sync payloads require the `cryptography` package if your vault/sync file was written by a machine that had it (`pip install cryptography`) — the stdlib fallback covers machines without it. Everything else works with zero dependencies.
 
 ## USP
 

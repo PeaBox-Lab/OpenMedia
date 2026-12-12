@@ -51,11 +51,13 @@ Residuals:
 - **Embed-health probe uses sample URLs** — policies can differ per content (e.g. ccc.de 404 pages vs real events); treat output as heuristic, and prefer real-item probes (via API-discovered items) when available.
 - Offline saves: surface source licence where known; consider format/quality choice and audio-only extraction (`-x`) as explicit user options.
 
-### 3.3 — Sync & Share
-- Optional E2E-encrypted sync to user-supplied WebDAV/S3 (client-side encryption with a user passphrase; server stores opaque blobs). Conflict policy: last-write-wins per collection with a visible merge log — no silent overwrites.
-- Share links (read-only library/playlist snapshots as signed JSON), collaborative playlists (same blob model).
-- OAuth device flows only where a provider supports user-supplied client IDs (YouTube, Twitch) — passwords still never touch OpenMedia.
-- Prerequisite: replace the custom vault cipher with a vetted AEAD (e.g. AES-GCM via `cryptography`, or a documented stdlib-only construction kept clearly labeled), with key rotation and vault export/recovery UX.
+### 3.3 — Sync & Share (core shipped in 3.3.0; residuals)
+Shipped: E2E-encrypted **WebDAV** sync (PBKDF2-600k → AEAD; AES-256-GCM via `cryptography` when present, HKDF-separated HMAC-CTR fallback otherwise); vault upgraded to versioned v2 tokens with v1 read-compatibility; passphrase never stored (asked per operation); pull-preview before apply; pre-sync local backup file; ETag-based conflict guard (409 until pull or explicit overwrite). Live-verified against a local WebDAV double: ciphertext-only remote, wrong-passphrase rejection, restore round-trip, conflict + force-overwrite.
+Residuals:
+- **S3 target** (SigV4 signing) — same blob format, second transport.
+- **Share links**: read-only snapshot tokens (`/api/shares/<token>`) — note the server binds loopback, so today this is same-machine/LAN-by-tunnel only; revisit if/when a hosted/share mode exists. Collaborative playlists on the same blob model.
+- **OAuth device flows** (YouTube/Twitch with user-supplied client IDs) — passwords still never touch OpenMedia.
+- **Vault key rotation / export-recovery UX**; merge-based conflict resolution (today: pull-or-overwrite, no silent merges — deliberately conservative).
 
 ### 3.4 — Intelligence (on-device only)
 - “More like this” v2: blend the current tag/source/rating heuristic with TF-IDF over titles/descriptions (pure stdlib/JS, no network).

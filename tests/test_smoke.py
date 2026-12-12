@@ -21,7 +21,7 @@ class OpenMediaSmokeTests(unittest.TestCase):
             with urlopen(req,timeout=5) as r:r.read();return r.status
         except HTTPError as e:e.read();return e.code
     def test_health(self):
-        data=self.get('/api/health');self.assertEqual(data['version'],'3.2.0');self.assertTrue(data['cache']['persistent'])
+        data=self.get('/api/health');self.assertEqual(data['version'],'3.3.0');self.assertTrue(data['cache']['persistent'])
     def test_state_and_progress(self):
         item={'id':'Smoke:video:1','name':'Smoke item','type':'video','source':'Smoke','sourceUrl':'https://example.invalid','favorite':False,'library':'Tests'}
         self.post('/api/state',{'libraries':['Tests'],'items':[item]});self.post('/api/progress',{'id':item['id'],'position':12,'duration':60})
@@ -31,8 +31,8 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',payload);data=self.get('/api/state')
         self.assertEqual(data['queue'],['Smoke:video:1']);self.assertEqual(data['history'][0]['playedAt'],123);self.assertEqual(data['preferences']['repeatMode'],'all')
     def test_backup_diagnostics_and_restore(self):
-        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.2.0');self.assertIn('state',backup)
-        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.2.0');self.assertIn('databaseBytes',diagnostics)
+        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.3.0');self.assertIn('state',backup)
+        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.3.0');self.assertIn('databaseBytes',diagnostics)
         restored=self.post('/api/restore',{'state':{'libraries':['Restored'],'items':[],'progress':{},'queue':[],'history':[],'preferences':{}}})
         self.assertTrue(restored['restored']);self.assertIn('Restored',restored['state']['libraries'])
     def test_authoritative_deletion_and_maintenance(self):
@@ -57,7 +57,7 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',{'items':[item],'libraries':[],'preferences':prefs,'replaceItems':True,'replaceLibraries':True})
         state=self.get('/api/state');self.assertEqual(state['preferences']['bookmarks'][0]['position'],33.5);self.assertEqual(state['preferences']['lastSession']['itemId'],'Recover:video:1')
     def test_provider_catalog(self):
-        data=self.get('/api/providers');self.assertEqual(data['version'],'3.2.0')
+        data=self.get('/api/providers');self.assertEqual(data['version'],'3.3.0')
         ids=[p['id'] for p in data['providers']]
         for expected in ('youtube','vimeo','dailymotion','peertube','soundcloud','twitch','tiktok','reddit','bilibili','rumble','odysee','archive','ccc','kick','niconico','piped'):
             self.assertIn(expected,ids)
@@ -97,9 +97,17 @@ class OpenMediaSmokeTests(unittest.TestCase):
             try:
                 urlopen(req,timeout=5);self.fail(action)
             except HTTPError as e:self.assertEqual(e.code,404,action);e.read()
+    def test_sync_status_and_guards(self):
+        data=self.get('/api/sync/status');self.assertIn('configured',data)
+        body=json.dumps({'passphrase':'long-enough-passphrase'}).encode()
+        for path in ('/api/sync/push','/api/sync/preview','/api/sync/apply'):
+            self.assertEqual(self.raw_status(path,'POST',body,{'Content-Type':'application/json'}),400,path)
+        self.post('/api/settings',{'SYNC_CONFIG':json.dumps({'url':'http://127.0.0.1:59999/openmedia-sync.enc','username':'u','remotePath':'openmedia-sync.enc'}),'SYNC_PASSWORD':'dav-pass'})
+        data=self.get('/api/sync/status');self.assertTrue(data['configured']);self.assertTrue(data['hasPassword']);self.assertNotIn('dav-pass',json.dumps(data))
+        self.assertEqual(self.raw_status('/api/sync/push','POST',body,{'Content-Type':'application/json'}),502)
     def test_version_consistency(self):
-        self.assertIn('v3.2.0',(ROOT/'sw.js').read_text(encoding='utf-8'))
-        manifest=json.loads((ROOT/'manifest.webmanifest').read_text(encoding='utf-8'));self.assertEqual(manifest['version'],'3.2.0');self.assertTrue(manifest['icons'])
-        self.assertIn('3.2',(ROOT/'index.html').read_text(encoding='utf-8'))
+        self.assertIn('v3.3.0',(ROOT/'sw.js').read_text(encoding='utf-8'))
+        manifest=json.loads((ROOT/'manifest.webmanifest').read_text(encoding='utf-8'));self.assertEqual(manifest['version'],'3.3.0');self.assertTrue(manifest['icons'])
+        self.assertIn('3.3',(ROOT/'index.html').read_text(encoding='utf-8'))
 
 if __name__=='__main__':unittest.main()

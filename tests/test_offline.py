@@ -1,4 +1,4 @@
-import importlib.util, os, tempfile, unittest
+import base64, hashlib, hmac, importlib.util, json, os, tempfile, unittest
 from pathlib import Path
 
 os.environ['OPENMEDIA_DATA'] = tempfile.mkdtemp(prefix='openmedia-offline-')
@@ -55,6 +55,63 @@ class InstanceOrderTests(unittest.TestCase):
     def test_healthy_first_stable(self):
         self.assertEqual(server.order_instances(['a', 'b', 'c'], {'c'}), ['c', 'a', 'b'])
         self.assertEqual(server.order_instances(['a', 'b'], set()), ['a', 'b'])
+
+
+class VaultV2Tests(unittest.TestCase):
+    def test_v1_token_still_reads(self):
+        key = server.vault_key(); raw = json.dumps({'K': 'v1-value'}).encode(); nonce = b'\x01' * 16
+        cipher = server.xor_bytes(raw, server.stream(key, nonce, len(raw)))
+        tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+        token = base64.urlsafe_b64encode(nonce + tag + cipher).decode()
+        self.assertEqual(server.unprotect(token), {'K': 'v1-value'})
+
+    def test_v2_roundtrip_and_format(self):
+        token = server.protect({'K': 'v2-value'})
+        self.assertTrue(token.startswith('v2'), token[:12])
+        self.assertEqual(server.unprotect(token), {'K': 'v2-value'})
+
+    def test_hmac_fallback_without_cryptography(self):
+        saved = server.AESGCM
+        try:
+            server.AESGCM = None
+            token = server.aead_encrypt(b'k' * 32, b'fallback-data')
+            self.assertTrue(token.startswith('v2hmac.'))
+            self.assertEqual(server.aead_decrypt(b'k' * 32, token), b'fallback-data')
+            self.assertIsNone(server.aead_decrypt(b'x' * 32, token))
+        finally:
+            server.AESGCM = saved
+        # tokens written by the fallback stay readable after AES-GCM is available again
+        self.assertEqual(server.aead_decrypt(b'k' * 32, token), b'fallback-data')
+
+
+class SyncCryptoTests(unittest.TestCase):
+    STATE = {'items': [{'id': 'a:1', 'name': 'Example'}], 'libraries': ['L'], 'queue': ['a:1'], 'history': [], 'preferences': {}}
+
+    def test_roundtrip(self):
+        blob = server.encrypt_sync(self.STATE, 'correct horse battery')
+        self.assertEqual(server.decrypt_sync(blob, 'correct horse battery')['items'][0]['id'], 'a:1')
+
+    def test_wrong_passphrase_rejected(self):
+        blob = server.encrypt_sync(self.STATE, 'correct horse battery')
+        with self.assertRaises(ValueError):
+            server.decrypt_sync(blob, 'Tr0ub4dor&3')
+
+    def test_short_passphrase_rejected(self):
+        with self.assertRaises(ValueError):
+            server.encrypt_sync(self.STATE, 'short')
+
+    def test_tampered_cipher_rejected(self):
+        blob = server.encrypt_sync(self.STATE, 'correct horse battery')
+        c = blob['cipher']; i = len(c) // 2
+        blob['cipher'] = c[:i] + ('A' if c[i] != 'A' else 'B') + c[i + 1:]
+        with self.assertRaises(ValueError):
+            server.decrypt_sync(blob, 'correct horse battery')
+
+    def test_remote_url_join(self):
+        self.assertEqual(server.sync_remote_url({'url': 'https://dav.example.com/sync/', 'remotePath': 'openmedia-sync.enc'}),
+                         'https://dav.example.com/sync/openmedia-sync.enc')
+        self.assertEqual(server.sync_remote_url({'url': 'https://dav.example.com/openmedia-sync.enc'}),
+                         'https://dav.example.com/openmedia-sync.enc')
 
 
 if __name__ == '__main__':

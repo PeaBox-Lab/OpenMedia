@@ -2,6 +2,10 @@
 import base64, concurrent.futures, hashlib, hmac, ipaddress, json, mimetypes, os, re, secrets, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except Exception:
+    AESGCM=None  # stdlib HMAC-CTR fallback below keeps zero-dependency installs working
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -11,7 +15,7 @@ from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parent; DATA=Path(os.getenv('OPENMEDIA_DATA', ROOT/'data')); DATA.mkdir(exist_ok=True); STARTED=time.time()
 HOST='127.0.0.1'; PORT=int(os.getenv('OPENMEDIA_PORT','8080')); DB=DATA/'openmedia.db'; VAULT=DATA/'provider-secrets.json'; KEY=DATA/'.vault-key'; TTL=600
 DOWNLOADS=DATA/'downloads'; DOWNLOADS.mkdir(exist_ok=True)
-VERSION='3.2.0'
+VERSION='3.3.0'
 MAX_BODY=25*1024*1024
 STATIC_FILES={'index.html','styles.css','app.js','sw.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'}
 LOCAL_HOSTS={'127.0.0.1','localhost','::1'}
@@ -49,13 +53,44 @@ def stream(key,nonce,n):
     while len(out)<n:
         out+=hmac.new(key,nonce+counter.to_bytes(8,'big'),hashlib.sha256).digest();counter+=1
     return out[:n]
+def hkdf(key,salt,info,length=32):
+    if isinstance(info,str):info=info.encode()
+    if not salt:salt=b'\x00'*32
+    prk=hmac.new(salt,key,hashlib.sha256).digest();out=b'';t=b'';c=1
+    while len(out)<length:
+        t=hmac.new(prk,t+info+bytes([c]),hashlib.sha256).digest();out+=t;c+=1
+    return out[:length]
+def xor_bytes(a,b):
+    if not a:return b''
+    return (int.from_bytes(a,'big')^int.from_bytes(b[:len(a)],'big')).to_bytes(len(a),'big')
+def aead_encrypt(master,plaintext):
+    if AESGCM:
+        nonce=secrets.token_bytes(12);ct=AESGCM(hkdf(master,b'','openmedia-aesgcm-key')).encrypt(nonce,plaintext,b'openmedia-v2')
+        return 'v2gcm.'+base64.urlsafe_b64encode(nonce+ct).decode()
+    enc=hkdf(master,b'','openmedia-enc-v2');mac=hkdf(master,b'','openmedia-mac-v2');nonce=secrets.token_bytes(16)
+    cipher=xor_bytes(plaintext,stream(enc,nonce,len(plaintext)));tag=hmac.new(mac,b'OMv2\x00'+nonce+cipher,hashlib.sha256).digest()
+    return 'v2hmac.'+base64.urlsafe_b64encode(nonce+tag+cipher).decode()
+def aead_decrypt(master,token):
+    if token.startswith('v2gcm.'):
+        if not AESGCM:raise ValueError('This payload needs the cryptography library (pip install cryptography)')
+        blob=base64.urlsafe_b64decode(token[6:]);nonce,cipher=blob[:12],blob[12:]
+        try:return AESGCM(hkdf(master,b'','openmedia-aesgcm-key')).decrypt(nonce,cipher,b'openmedia-v2')
+        except Exception:return None
+    if token.startswith('v2hmac.'):
+        blob=base64.urlsafe_b64decode(token[7:]);nonce,tag,cipher=blob[:16],blob[16:48],blob[48:]
+        mac=hkdf(master,b'','openmedia-mac-v2')
+        if not hmac.compare_digest(tag,hmac.new(mac,b'OMv2\x00'+nonce+cipher,hashlib.sha256).digest()):return None
+        return xor_bytes(cipher,stream(hkdf(master,b'','openmedia-enc-v2'),nonce,len(cipher)))
+    # legacy v1 vault tokens: raw key used for both stream and tag
+    blob=base64.urlsafe_b64decode(token);nonce,tag,cipher=blob[:16],blob[16:48],blob[48:]
+    if not hmac.compare_digest(tag,hmac.new(master,nonce+cipher,hashlib.sha256).digest()):return None
+    return xor_bytes(cipher,stream(master,nonce,len(cipher)))
 def protect(obj):
-    raw=json.dumps(obj).encode();key=vault_key();nonce=secrets.token_bytes(16);cipher=bytes(a^b for a,b in zip(raw,stream(key,nonce,len(raw))));tag=hmac.new(key,nonce+cipher,hashlib.sha256).digest();return base64.urlsafe_b64encode(nonce+tag+cipher).decode()
+    return aead_encrypt(vault_key(),json.dumps(obj).encode())
 def unprotect(token):
     try:
-        blob=base64.urlsafe_b64decode(token);nonce,tag,cipher=blob[:16],blob[16:48],blob[48:];key=vault_key()
-        if not hmac.compare_digest(tag,hmac.new(key,nonce+cipher,hashlib.sha256).digest()):return {}
-        return json.loads(bytes(a^b for a,b in zip(cipher,stream(key,nonce,len(cipher)))))
+        raw=aead_decrypt(vault_key(),token)
+        return json.loads(raw) if raw is not None else {}
     except Exception:return {}
 def read_secrets():
     return unprotect(VAULT.read_text()) if VAULT.exists() else {}
@@ -69,7 +104,7 @@ def fetch_json(url,headers=None,retries=3):
     last=None
     for attempt in range(retries):
         try:
-            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2',**(headers or {})})
+            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})})
             with urlopen(req,timeout=15) as res:return json.loads(res.read().decode())
         except (HTTPError,URLError,TimeoutError) as e:
             last=e
@@ -77,7 +112,7 @@ def fetch_json(url,headers=None,retries=3):
             time.sleep(.35*(2**attempt))
     raise last
 def fetch_text(url,headers=None,timeout=15):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2',**(headers or {})})
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})})
     with urlopen(req,timeout=timeout) as res:return res.read()
 def cached(key,fn):
     with db_conn() as con:
@@ -390,7 +425,7 @@ def diagnostics():
     with db_conn() as con:
         counts={name:con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0] for name in ('libraries','items','progress','cache','app_state','downloads')}
     tool=download_tool()
-    return {'version':VERSION,'uptimeSeconds':round(time.time()-STARTED,1),'databaseBytes':DB.stat().st_size if DB.exists() else 0,'tables':counts,'vaultConfigured':VAULT.exists(),'host':HOST,'port':PORT,'pipedInstances':PIPED_INSTANCES,'offlineDownloads':{'available':tool['available'],'label':tool['label'],'directory':'data/downloads'}}
+    return {'version':VERSION,'uptimeSeconds':round(time.time()-STARTED,1),'databaseBytes':DB.stat().st_size if DB.exists() else 0,'tables':counts,'vaultConfigured':VAULT.exists(),'host':HOST,'port':PORT,'pipedInstances':PIPED_INSTANCES,'offlineDownloads':{'available':tool['available'],'label':tool['label'],'directory':'data/downloads'},'syncConfigured':bool(get_sync_config().get('url'))}
 def restore_state(payload):
     state=payload.get('state',payload)
     with db_conn() as con:
@@ -547,7 +582,7 @@ def frame_policy(headers):
 def probe_embed(name,url,note):
     base={'provider':name,'url':url,'note':note}
     try:
-        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.2','Range':'bytes=0-2048'})
+        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3','Range':'bytes=0-2048'})
         with urlopen(req,timeout=8) as res:
             hdrs={k.lower():v for k,v in res.headers.items()}
             return {**base,'reachable':True,'status':res.status,'framePolicy':frame_policy(hdrs),'finalUrl':res.geturl()}
@@ -584,6 +619,79 @@ def provider_status():
     configured={'youtube':bool(secret('YOUTUBE_API_KEY')),'vimeo':bool(secret('VIMEO_ACCESS_TOKEN')),'dailymotion':True,'peertube':True}
     with db_conn() as con:entries=con.execute('SELECT COUNT(*) FROM cache').fetchone()[0];saved=con.execute('SELECT COUNT(*) FROM items').fetchone()[0]
     return {'version':VERSION,'firstRun':not VAULT.exists() and not configured['youtube'] and not configured['vimeo'],'storage':{'database':'Ready','savedItems':saved},'cache':{'entries':entries,'ttlSeconds':TTL,'persistent':True},'providers':{k:{'ready':v} for k,v in configured.items()}}
+class SyncConflict(Exception):pass
+def get_sync_config():
+    try:cfg=json.loads(secret('SYNC_CONFIG') or '{}')
+    except Exception:cfg={}
+    return cfg if isinstance(cfg,dict) else {}
+def save_sync_config(patch):
+    cfg={**get_sync_config(),**patch};write_secrets({'SYNC_CONFIG':json.dumps(cfg)});return cfg
+def sync_remote_url(cfg):
+    url=(cfg.get('url') or '').strip()
+    if not url:return ''
+    if url.endswith('/'):return url+(cfg.get('remotePath') or 'openmedia-sync.enc').lstrip('/')
+    return url
+def require_sync_target():
+    cfg=get_sync_config();url=sync_remote_url(cfg)
+    u=urlparse(url)
+    if u.scheme not in ('http','https') or not u.hostname:raise ValueError('Set a valid http(s) sync URL in Sync & share setup first')
+    return cfg,url
+def webdav_request(method,url,cfg,body=None,headers=None):
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.3',**(headers or {})},method=method,data=body)
+    if cfg.get('username'):
+        creds=base64.b64encode(f"{cfg['username']}:{secret('SYNC_PASSWORD')}".encode()).decode();req.add_header('Authorization',f'Basic {creds}')
+    with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()
+def sync_etag(headers):
+    return headers.get('etag') or headers.get('last-modified') or ''
+def encrypt_sync(state,passphrase):
+    if len(passphrase or '')<8:raise ValueError('Sync passphrase must be at least 8 characters')
+    salt=secrets.token_bytes(16);iterations=600000
+    master=hashlib.pbkdf2_hmac('sha256',passphrase.encode(),salt,iterations,32)
+    plain=json.dumps(state).encode()
+    return {'format':'openmedia-sync','version':2,'kdf':'pbkdf2-sha256','iterations':iterations,'salt':base64.urlsafe_b64encode(salt).decode(),'cipher':aead_encrypt(master,plain),'plainSha256':hashlib.sha256(plain).hexdigest(),'created':datetime.now(timezone.utc).isoformat(),'appVersion':VERSION}
+def decrypt_sync(blob,passphrase):
+    if not isinstance(blob,dict) or blob.get('format')!='openmedia-sync':raise ValueError('Remote file is not an OpenMedia sync file')
+    iterations=int(blob.get('iterations') or 0)
+    if iterations<100000 or iterations>2000000:raise ValueError('Unsupported sync KDF parameters')
+    master=hashlib.pbkdf2_hmac('sha256',(passphrase or '').encode(),base64.urlsafe_b64decode(blob.get('salt','')),iterations,32)
+    raw=aead_decrypt(master,blob.get('cipher',''))
+    if raw is None:raise ValueError('Wrong passphrase or corrupted sync data')
+    if blob.get('plainSha256') and hashlib.sha256(raw).hexdigest()!=blob['plainSha256']:raise ValueError('Sync data corrupted (checksum mismatch)')
+    state=json.loads(raw)
+    if not isinstance(state,dict) or 'items' not in state:raise ValueError('Sync payload does not contain an OpenMedia library')
+    return state
+def sync_push(passphrase,force=False):
+    cfg,url=require_sync_target();etag=''
+    try:_,hdrs,_=webdav_request('HEAD',url,cfg);etag=sync_etag(hdrs)
+    except HTTPError as e:
+        if e.code!=404:etag=''
+    if etag and cfg.get('lastEtag') and etag!=cfg['lastEtag'] and not force:raise SyncConflict('The remote sync file changed since your last sync. Pull first, or push again with “overwrite” to replace it.')
+    raw=json.dumps(encrypt_sync(saved_state(),passphrase)).encode()
+    _,hdrs,_=webdav_request('PUT',url,cfg,body=raw,headers={'Content-Type':'application/json'});new_etag=sync_etag(hdrs)
+    if not new_etag:
+        try:_,hdrs,_=webdav_request('HEAD',url,cfg);new_etag=sync_etag(hdrs)
+        except Exception:new_etag=''
+    save_sync_config({'lastEtag':new_etag,'lastSyncAt':time.time(),'lastDirection':'push'})
+    return {'pushed':True,'bytes':len(raw),'etag':new_etag,'syncedAt':time.time()}
+def sync_fetch_state(passphrase):
+    cfg,url=require_sync_target();_,hdrs,raw=webdav_request('GET',url,cfg)
+    blob=json.loads(raw.decode())
+    state=decrypt_sync(blob,passphrase)
+    summary={'items':len(state.get('items') or []),'libraries':len(state.get('libraries') or []),'queue':len(state.get('queue') or []),'history':len(state.get('history') or []),'created':blob.get('created'),'appVersion':blob.get('appVersion')}
+    return summary,state,sync_etag(hdrs)
+def sync_preview(passphrase):
+    summary,_,_=sync_fetch_state(passphrase);return summary
+def sync_apply(passphrase):
+    summary,state,etag=sync_fetch_state(passphrase)
+    backups=DATA/'backups';backups.mkdir(exist_ok=True);fname=f'pre-sync-{int(time.time())}.json'
+    (backups/fname).write_text(json.dumps({'app':'OpenMedia Lite','version':VERSION,'exportedAt':datetime.now(timezone.utc).isoformat(),'state':saved_state()},indent=2),encoding='utf-8')
+    restore_state({'state':state})
+    save_sync_config({'lastEtag':etag,'lastSyncAt':time.time(),'lastDirection':'pull'})
+    return {'restored':True,'summary':summary,'backupFile':fname,'syncedAt':time.time()}
+def sync_status():
+    cfg=get_sync_config()
+    return {'configured':bool((cfg.get('url') or '').strip()),'url':cfg.get('url',''),'username':cfg.get('username',''),'remotePath':cfg.get('remotePath','openmedia-sync.enc'),'hasPassword':bool(secret('SYNC_PASSWORD')),'lastSyncAt':cfg.get('lastSyncAt',0),'lastDirection':cfg.get('lastDirection','')}
+
 class Handler(SimpleHTTPRequestHandler):
     def translate_path(self,path):
         rel=urllib.parse.unquote(urlparse(path).path).lstrip('/') or 'index.html'
@@ -655,6 +763,7 @@ class Handler(SimpleHTTPRequestHandler):
                 data,hit=cached('feed:'+fprov+':'+furl,lambda:feed(fprov,furl));return self.send_json({**data,'cacheHit':hit})
             except (HTTPError,URLError,TimeoutError,ValueError):return self.send_json({'provider':fprov,'results':[],'warnings':['Feed request failed — provider unreachable or unsupported'],'source':furl,'cacheHit':False},502)
             except ET.ParseError:return self.send_json({'provider':fprov,'results':[],'warnings':['Feed request failed — provider unreachable or unsupported'],'source':furl,'cacheHit':False},502)
+        if u.path=='/api/sync/status':return self.send_json(sync_status())
         if u.path=='/api/downloads':
             tool=download_tool();return self.send_json({'tool':{'available':tool['available'],'label':tool['label']},'jobs':list_downloads()})
         if u.path=='/api/embed-health':
@@ -685,7 +794,19 @@ class Handler(SimpleHTTPRequestHandler):
             try:return self.send_json({'restored':True,'state':restore_state(data)})
             except Exception:return self.send_json({'error':'Backup restore failed'},400)
         if u.path=='/api/settings':
-            allowed={k:data.get(k,'') for k in ('YOUTUBE_API_KEY','VIMEO_ACCESS_TOKEN','DAILYMOTION_ACCESS_TOKEN','PEERTUBE_INSTANCE')};write_secrets(allowed);return self.send_json({'saved':True,'health':provider_status()})
+            if isinstance(data.get('SYNC_CONFIG'),str) and data['SYNC_CONFIG'].strip():
+                try:
+                    newcfg=json.loads(data['SYNC_CONFIG']);merged={**get_sync_config(),**{k:newcfg[k] for k in ('url','username','remotePath') if isinstance(newcfg,dict) and k in newcfg}};data={**data,'SYNC_CONFIG':json.dumps(merged)}
+                except Exception:return self.send_json({'error':'Invalid sync configuration'},400)
+            allowed={k:data.get(k,'') for k in ('YOUTUBE_API_KEY','VIMEO_ACCESS_TOKEN','DAILYMOTION_ACCESS_TOKEN','PEERTUBE_INSTANCE','SYNC_PASSWORD','SYNC_CONFIG')};write_secrets(allowed);return self.send_json({'saved':True,'health':provider_status()})
+        if u.path in ('/api/sync/push','/api/sync/preview','/api/sync/apply'):
+            try:
+                if u.path.endswith('/push'):return self.send_json(sync_push(str(data.get('passphrase','')),bool(data.get('force'))))
+                if u.path.endswith('/preview'):return self.send_json({'summary':sync_preview(str(data.get('passphrase','')))})
+                return self.send_json(sync_apply(str(data.get('passphrase',''))))
+            except SyncConflict as e:return self.send_json({'error':str(e),'remoteChanged':True},409)
+            except ValueError as e:return self.send_json({'error':str(e)},400)
+            except (HTTPError,URLError,TimeoutError) as e:return self.send_json({'error':f'Sync server unreachable ({type(e).__name__})'},502)
         if u.path=='/api/downloads':
             action=data.get('action','create')
             if action=='cancel':
