@@ -45,19 +45,23 @@ Implemented the 3.2 items from §4 (below, now marked shipped/residual): yt-dlp 
 ### 3.2 — Offline & Playback (shipped in 3.2.0; residuals)
 Shipped: yt-dlp sidecar (argv exec, 2-job concurrency, SQLite job tracking, Range-streamed playback, cancel/delete, private-URL rejection); embed-health probe (16 origins, XFO/CSP `frame-ancestors` classification — Reddit post pages + ccc.de event pages are `SAMEORIGIN`-blocked, see below); startup Piped health-ordering; per-provider speed memory; description chapters; Media Session position state; media.ccc.de search rebuilt on the current frab API shape (direct-MP4 playback).
 Residuals:
-- **Reddit playback**: post-page iframes are frame-blocked and the legacy `embed.redditmedia.com/?url=` endpoint 404s; the supported widget is a JS script (`embed.reddit.com/widgets.js`) — needs a dedicated widget mode (CSP allowlist for that script origin) or accept external-only.
-- **Pasted media.ccc.de links** still attempt the (blocked) event page; only search-discovered items get direct MP4s. A `/api/resolve` endpoint (slug → event → recording_url) would close this.
-- **Twitframe** (X embeds) is a third-party intermediary and was unreachable during verification; replace or drop to external-only if it stays down.
+- **Reddit/X playback**: shipped in 3.5 as official-widget srcdoc embeds (replacing blocked post-page iframes and Twitframe); parsing unit-tested, but widget rendering still wants a real-browser visual check.
+- **Pasted media.ccc.de links**: shipped in 3.5 via `/api/resolve` (slug → event → direct MP4), live-verified.
 - **Embed-health probe uses sample URLs** — policies can differ per content (e.g. ccc.de 404 pages vs real events); treat output as heuristic, and prefer real-item probes (via API-discovered items) when available.
 - Offline saves: surface source licence where known; consider format/quality choice and audio-only extraction (`-x`) as explicit user options.
 
 ### 3.3 — Sync & Share (core shipped in 3.3.0; residuals)
 Shipped: E2E-encrypted **WebDAV** sync (PBKDF2-600k → AEAD; AES-256-GCM via `cryptography` when present, HKDF-separated HMAC-CTR fallback otherwise); vault upgraded to versioned v2 tokens with v1 read-compatibility; passphrase never stored (asked per operation); pull-preview before apply; pre-sync local backup file; ETag-based conflict guard (409 until pull or explicit overwrite). Live-verified against a local WebDAV double: ciphertext-only remote, wrong-passphrase rejection, restore round-trip, conflict + force-overwrite.
 Residuals:
-- **S3 target** (SigV4 signing) — same blob format, second transport.
-- **Share links**: read-only snapshot tokens (`/api/shares/<token>`) — note the server binds loopback, so today this is same-machine/LAN-by-tunnel only; revisit if/when a hosted/share mode exists. Collaborative playlists on the same blob model.
-- **OAuth device flows** (YouTube/Twitch with user-supplied client IDs) — passwords still never touch OpenMedia.
-- **Vault key rotation / export-recovery UX**; merge-based conflict resolution (today: pull-or-overwrite, no silent merges — deliberately conservative).
+- **Collaborative playlists** on the same blob model; **OAuth device flows** (YouTube/Twitch with user-supplied client IDs) — passwords still never touch OpenMedia.
+- **Vault export/recovery UX** beyond rotation (shipped 3.5).
+
+### 3.5 — Complete the connections (shipped in 3.5.0)
+- **S3 transport** for sync: stdlib SigV4 signing (deterministic unit-tested shape; live-verified against a local S3 double capturing the Authorization header — real-AWS verification still advisable), same blob/conflict/preview flow.
+- **Merge apply** for sync pull: union semantics per collection (items by id remote-wins, progress newest-wins, history latest-per-item, playlists/reminders/bookmarks/subscriptions unioned), still behind a pre-sync backup. Live-verified union of diverged libraries.
+- **Share snapshots**: tokenized read-only JSON snapshots (`/api/shares/<token>`, list/revoke in UI), loopback-served by design; `blob:` local files excluded.
+- **Vault key rotation**: backup → swap → verify → cleanup, auto-restore on failure, unit-tested to preserve secrets.
+- **media.ccc.de resolve**: `/api/resolve` maps pasted `/v/<slug>` URLs to direct-MP4 playback via frab search (live-verified); **Reddit/X widget embeds** replace blocked-page/Twitframe iframes (official embed scripts via srcdoc, CSP-allowlisted; needs a real-browser visual check). `parseWeb` gained Node-executed tests (11 URL shapes).
 
 ### 3.4 — Intelligence (shipped in 3.4.0, on-device only)
 Shipped: text-token-aware “more like this” (stopword-filtered title/description overlap blended into the existing heuristic, re-ranking the top-50 pool); cross-provider dedupe in Maintenance (normalized title + duration spread ≤3s, alongside exact-URL groups); tag suggestions in the details dialog (library vocabulary matched against title/description); weekly digest appended to Usage insights (plays/provider this week, unread feed episodes, top Watch Later, in-progress count). Pure-function JS units (tokeniser, digest) are covered by Node-executed tests when Node is present.

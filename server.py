@@ -15,11 +15,11 @@ from urllib.request import Request, urlopen
 ROOT=Path(__file__).resolve().parent; DATA=Path(os.getenv('OPENMEDIA_DATA', ROOT/'data')); DATA.mkdir(exist_ok=True); STARTED=time.time()
 HOST='127.0.0.1'; PORT=int(os.getenv('OPENMEDIA_PORT','8080')); DB=DATA/'openmedia.db'; VAULT=DATA/'provider-secrets.json'; KEY=DATA/'.vault-key'; TTL=600
 DOWNLOADS=DATA/'downloads'; DOWNLOADS.mkdir(exist_ok=True)
-VERSION='3.4.0'
+VERSION='3.5.0'
 MAX_BODY=25*1024*1024
 STATIC_FILES={'index.html','styles.css','app.js','sw.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'}
 LOCAL_HOSTS={'127.0.0.1','localhost','::1'}
-CSP="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'self'"
+CSP="default-src 'self'; script-src 'self' https://embed.reddit.com https://platform.twitter.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'self'"
 def db():
     con=sqlite3.connect(DB,timeout=10);con.row_factory=sqlite3.Row
     con.executescript('''
@@ -30,6 +30,7 @@ def db():
     CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY,position REAL NOT NULL,duration REAL NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS app_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY,url TEXT NOT NULL,title TEXT DEFAULT '',status TEXT NOT NULL,file TEXT DEFAULT '',size INTEGER DEFAULT 0,progress REAL DEFAULT 0,error TEXT DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS shares(token TEXT PRIMARY KEY,name TEXT DEFAULT '',created REAL NOT NULL,payload TEXT NOT NULL);
     ''');return con
 @contextmanager
 def db_conn():
@@ -104,7 +105,7 @@ def fetch_json(url,headers=None,retries=3):
     last=None
     for attempt in range(retries):
         try:
-            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})})
+            req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})})
             with urlopen(req,timeout=15) as res:return json.loads(res.read().decode())
         except (HTTPError,URLError,TimeoutError) as e:
             last=e
@@ -112,7 +113,7 @@ def fetch_json(url,headers=None,retries=3):
             time.sleep(.35*(2**attempt))
     raise last
 def fetch_text(url,headers=None,timeout=15):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})})
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})})
     with urlopen(req,timeout=timeout) as res:return res.read()
 def cached(key,fn):
     with db_conn() as con:
@@ -274,22 +275,31 @@ def archive(q,limit,order):
 def _int_or_none(v):
     try:return int(v)
     except (TypeError,ValueError):return None
-def ccc(q,limit,order):
+def _ccc_result(x):
     # frab API shape: identity/links/thumbs live on the EVENT; recordings carry only files.
-    # Event pages send X-Frame-Options: SAMEORIGIN, so playback uses the direct MP4 (recording_url) natively.
-    data=fetch_json('https://media.ccc.de/public/events/search?'+urlencode({'q':q,'sort':'date' if order=='date' else 'relevance'}));out=[]
-    for x in (data.get('events') or [])[:limit]:
-        ident=x.get('guid') or x.get('slug')
-        if not ident:continue
-        recs=[v for v in (x.get('recordings') or []) if v.get('recording_url')]
-        rec=next((v for v in recs if v.get('mime_type')=='video/mp4' and v.get('high_quality')),next((v for v in recs if v.get('mime_type')=='video/mp4'),recs[0] if recs else None))
-        page=x.get('frontend_link') or f'https://media.ccc.de/v/{ident}'
-        title=x.get('title') or 'Untitled'
-        if x.get('subtitle'):title=f"{title} — {x['subtitle']}"
-        r=result('media.ccc.de',ident,title,'video',x.get('poster_url') or x.get('thumb_url') or '',page,'',_int_or_none(x.get('duration')) or _int_or_none(rec.get('length')) if rec else _int_or_none(x.get('duration')),x.get('release_date') or x.get('date'),x.get('description') or '')
-        if rec:r['url']=(rec['recording_url'].rsplit('/',1)[0]+'/'+rec['filename']) if rec.get('filename') else rec['recording_url']+'.mp4'
-        out.append(r)
-    return out,[]
+    # Event pages send X-Frame-Options: SAMEORIGIN, so playback uses the direct MP4 natively.
+    ident=x.get('guid') or x.get('slug')
+    if not ident:return None
+    recs=[v for v in (x.get('recordings') or []) if v.get('recording_url')]
+    rec=next((v for v in recs if v.get('mime_type')=='video/mp4' and v.get('high_quality')),next((v for v in recs if v.get('mime_type')=='video/mp4'),recs[0] if recs else None))
+    page=x.get('frontend_link') or f'https://media.ccc.de/v/{ident}'
+    title=x.get('title') or 'Untitled'
+    if x.get('subtitle'):title=f"{title} — {x['subtitle']}"
+    r=result('media.ccc.de',ident,title,'video',x.get('poster_url') or x.get('thumb_url') or '',page,'',_int_or_none(x.get('duration')) or _int_or_none(rec.get('length')) if rec else _int_or_none(x.get('duration')),x.get('release_date') or x.get('date'),x.get('description') or '')
+    if rec:r['url']=(rec['recording_url'].rsplit('/',1)[0]+'/'+rec['filename']) if rec.get('filename') else rec['recording_url']+'.mp4'
+    return r
+def ccc(q,limit,order):
+    data=fetch_json('https://media.ccc.de/public/events/search?'+urlencode({'q':q,'sort':'date' if order=='date' else 'relevance'}))
+    return [r for x in (data.get('events') or [])[:limit] if (r:=_ccc_result(x))],[]
+def ccc_resolve(url):
+    slug=urlparse(url or '').path.rstrip('/').rsplit('/',1)[-1]
+    if not slug or 'media.ccc.de' not in (urlparse(url or '').hostname or ''):raise ValueError('Not a media.ccc.de recording URL')
+    data=fetch_json('https://media.ccc.de/public/events/search?'+urlencode({'q':urllib.parse.unquote(slug).replace('-',' '),'sort':'relevance'}))
+    for x in data.get('events') or []:
+        if (x.get('frontend_link') or '').rstrip('/').rsplit('/',1)[-1]==slug:
+            r=_ccc_result(x)
+            if r:return r
+    raise ValueError('Recording not found via media.ccc.de API')
 
 def duration_ok(seconds,key):
     if key=='any' or seconds is None:return True
@@ -423,7 +433,7 @@ def save_state(payload):
             if key in payload:con.execute('INSERT OR REPLACE INTO app_state VALUES(?,?,?)',(key,json.dumps(payload[key]),time.time()))
 def diagnostics():
     with db_conn() as con:
-        counts={name:con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0] for name in ('libraries','items','progress','cache','app_state','downloads')}
+        counts={name:con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0] for name in ('libraries','items','progress','cache','app_state','downloads','shares')}
     tool=download_tool()
     return {'version':VERSION,'uptimeSeconds':round(time.time()-STARTED,1),'databaseBytes':DB.stat().st_size if DB.exists() else 0,'tables':counts,'vaultConfigured':VAULT.exists(),'host':HOST,'port':PORT,'pipedInstances':PIPED_INSTANCES,'offlineDownloads':{'available':tool['available'],'label':tool['label'],'directory':'data/downloads'},'syncConfigured':bool(get_sync_config().get('url'))}
 def restore_state(payload):
@@ -582,7 +592,7 @@ def frame_policy(headers):
 def probe_embed(name,url,note):
     base={'provider':name,'url':url,'note':note}
     try:
-        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4','Range':'bytes=0-2048'})
+        req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5','Range':'bytes=0-2048'})
         with urlopen(req,timeout=8) as res:
             hdrs={k.lower():v for k,v in res.headers.items()}
             return {**base,'reachable':True,'status':res.status,'framePolicy':frame_policy(hdrs),'finalUrl':res.geturl()}
@@ -637,7 +647,7 @@ def require_sync_target():
     if u.scheme not in ('http','https') or not u.hostname:raise ValueError('Set a valid http(s) sync URL in Sync & share setup first')
     return cfg,url
 def webdav_request(method,url,cfg,body=None,headers=None):
-    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.4',**(headers or {})},method=method,data=body)
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**(headers or {})},method=method,data=body)
     if cfg.get('username'):
         creds=base64.b64encode(f"{cfg['username']}:{secret('SYNC_PASSWORD')}".encode()).decode();req.add_header('Authorization',f'Basic {creds}')
     with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()
@@ -660,37 +670,138 @@ def decrypt_sync(blob,passphrase):
     state=json.loads(raw)
     if not isinstance(state,dict) or 'items' not in state:raise ValueError('Sync payload does not contain an OpenMedia library')
     return state
+def _hmac256(key,msg):
+    return hmac.new(key,msg.encode() if isinstance(msg,str) else msg,hashlib.sha256).digest()
+def s3_auth_headers(method,url,access_key,secret_key,region,body,now):
+    u=urlparse(url);amzdate=now.strftime('%Y%m%dT%H%M%SZ');datestamp=now.strftime('%Y%m%d')
+    payload_hash=hashlib.sha256(body or b'').hexdigest()
+    hdrs={'x-amz-content-sha256':payload_hash,'x-amz-date':amzdate}
+    header_map={'host':u.netloc.lower(),**hdrs};signed_keys=sorted(header_map.keys())
+    canonical_headers=''.join(f'{k}:{header_map[k]}\n' for k in signed_keys);signed_headers=';'.join(signed_keys)
+    canonical_request='\n'.join([method,u.path or '/',u.query or '',canonical_headers,signed_headers,payload_hash])
+    scope=f'{datestamp}/{region}/s3/aws4_request'
+    string_to_sign='\n'.join(['AWS4-HMAC-SHA256',amzdate,scope,hashlib.sha256(canonical_request.encode()).hexdigest()])
+    k=_hmac256(('AWS4'+secret_key).encode(),datestamp);k=_hmac256(k,region);k=_hmac256(k,'s3');k=_hmac256(k,'aws4_request')
+    signature=hmac.new(k,string_to_sign.encode(),hashlib.sha256).hexdigest()
+    return {**hdrs,'Authorization':f'AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}'}
+def s3_request(method,url,cfg,body=None,headers=None):
+    hdrs=s3_auth_headers(method,url,cfg.get('accessKey') or cfg.get('username') or '',secret('SYNC_PASSWORD'),cfg.get('region') or 'us-east-1',body,datetime.now(timezone.utc))
+    req=Request(url,headers={'User-Agent':'OpenMedia-Lite/3.5',**hdrs,**(headers or {})},method=method,data=body)
+    with urlopen(req,timeout=25) as res:return res.status,{k.lower():v for k,v in res.headers.items()},res.read()
+def sync_request(method,url,cfg,body=None,headers=None):
+    if cfg.get('transport')=='s3':return s3_request(method,url,cfg,body,headers)
+    return webdav_request(method,url,cfg,body,headers)
 def sync_push(passphrase,force=False):
     cfg,url=require_sync_target();etag=''
-    try:_,hdrs,_=webdav_request('HEAD',url,cfg);etag=sync_etag(hdrs)
+    try:_,hdrs,_=sync_request('HEAD',url,cfg);etag=sync_etag(hdrs)
     except HTTPError as e:
         if e.code!=404:etag=''
     if etag and cfg.get('lastEtag') and etag!=cfg['lastEtag'] and not force:raise SyncConflict('The remote sync file changed since your last sync. Pull first, or push again with “overwrite” to replace it.')
     raw=json.dumps(encrypt_sync(saved_state(),passphrase)).encode()
-    _,hdrs,_=webdav_request('PUT',url,cfg,body=raw,headers={'Content-Type':'application/json'});new_etag=sync_etag(hdrs)
+    _,hdrs,_=sync_request('PUT',url,cfg,body=raw,headers={'Content-Type':'application/json'});new_etag=sync_etag(hdrs)
     if not new_etag:
-        try:_,hdrs,_=webdav_request('HEAD',url,cfg);new_etag=sync_etag(hdrs)
+        try:_,hdrs,_=sync_request('HEAD',url,cfg);new_etag=sync_etag(hdrs)
         except Exception:new_etag=''
     save_sync_config({'lastEtag':new_etag,'lastSyncAt':time.time(),'lastDirection':'push'})
     return {'pushed':True,'bytes':len(raw),'etag':new_etag,'syncedAt':time.time()}
 def sync_fetch_state(passphrase):
-    cfg,url=require_sync_target();_,hdrs,raw=webdav_request('GET',url,cfg)
+    cfg,url=require_sync_target();_,hdrs,raw=sync_request('GET',url,cfg)
     blob=json.loads(raw.decode())
     state=decrypt_sync(blob,passphrase)
     summary={'items':len(state.get('items') or []),'libraries':len(state.get('libraries') or []),'queue':len(state.get('queue') or []),'history':len(state.get('history') or []),'created':blob.get('created'),'appVersion':blob.get('appVersion')}
     return summary,state,sync_etag(hdrs)
 def sync_preview(passphrase):
     summary,_,_=sync_fetch_state(passphrase);return summary
-def sync_apply(passphrase):
+def merge_state(local,remote):
+    def by_id(items):return {x['id']:x for x in (items or []) if isinstance(x,dict) and x.get('id')}
+    li,ri=by_id(local.get('items')),by_id(remote.get('items'))
+    items=list(ri.values())+[x for k,x in li.items() if k not in ri]
+    libs=list(dict.fromkeys([*(remote.get('libraries') or []),*(local.get('libraries') or [])]))
+    progress={}
+    for src in (local.get('progress') or {},remote.get('progress') or {}):
+        for k,v in src.items():
+            if k not in progress or (isinstance(v,dict) and v.get('updated',0)>(progress[k].get('updated',0) if isinstance(progress[k],dict) else 0)):progress[k]=v
+    rqueue=remote.get('queue') or []
+    queue=list(rqueue)+[q for q in (local.get('queue') or []) if q not in rqueue]
+    hist={}
+    for h in (local.get('history') or [])+(remote.get('history') or []):
+        if isinstance(h,dict) and h.get('id') and (h['id'] not in hist or h.get('playedAt',0)>hist[h['id']].get('playedAt',0)):hist[h['id']]=h
+    history=sorted(hist.values(),key=lambda h:h.get('playedAt',0),reverse=True)[:100]
+    lp,rp=(local.get('preferences') or {}),(remote.get('preferences') or {})
+    prefs={**lp,**rp}
+    subs={}
+    for s in (lp.get('subscriptions') or [])+(rp.get('subscriptions') or []):
+        if isinstance(s,dict) and s.get('url'):subs[s['url']]=s
+    if subs:prefs['subscriptions']=list(subs.values())
+    def union_by(key,entries):
+        seen={}
+        for entry in entries:
+            if isinstance(entry,dict) and entry.get(key):seen[entry[key]]=entry
+        return list(seen.values())
+    for pref in ('reminders','bookmarks'):
+        merged_union=union_by('id',(lp.get(pref) or [])+(rp.get(pref) or []))
+        if merged_union:prefs[pref]=merged_union
+    playlists={}
+    for p in (lp.get('playlists') or []):
+        if isinstance(p,dict) and p.get('name'):playlists[p['name']]={'id':p.get('id') or secrets.token_hex(4),'name':p['name'],'items':list(p.get('items') or [])}
+    for p in (rp.get('playlists') or []):
+        if isinstance(p,dict) and p.get('name'):
+            if p['name'] in playlists:playlists[p['name']]['items']=list(dict.fromkeys(playlists[p['name']]['items']+(p.get('items') or [])))
+            else:playlists[p['name']]={'id':p.get('id') or secrets.token_hex(4),'name':p['name'],'items':list(p.get('items') or [])}
+    if playlists:prefs['playlists']=list(playlists.values())
+    return {'libraries':libs,'items':items,'progress':progress,'queue':queue,'history':history,'preferences':prefs}
+def sync_apply(passphrase,mode='replace'):
+    if mode not in ('replace','merge'):raise ValueError('Sync apply mode must be replace or merge')
     summary,state,etag=sync_fetch_state(passphrase)
     backups=DATA/'backups';backups.mkdir(exist_ok=True);fname=f'pre-sync-{int(time.time())}.json'
     (backups/fname).write_text(json.dumps({'app':'OpenMedia Lite','version':VERSION,'exportedAt':datetime.now(timezone.utc).isoformat(),'state':saved_state()},indent=2),encoding='utf-8')
-    restore_state({'state':state})
+    restore_state({'state':merge_state(saved_state(),state) if mode=='merge' else state})
     save_sync_config({'lastEtag':etag,'lastSyncAt':time.time(),'lastDirection':'pull'})
     return {'restored':True,'summary':summary,'backupFile':fname,'syncedAt':time.time()}
+def create_share(name,items):
+    if not isinstance(items,list):raise ValueError('items must be a list')
+    clean=[]
+    for x in items[:500]:
+        if not isinstance(x,dict) or not x.get('id') or not x.get('name'):continue
+        if str(x.get('url','')).startswith('blob:'):continue
+        clean.append(x)
+    payload={'app':'OpenMedia Lite','version':VERSION,'sharedAt':datetime.now(timezone.utc).isoformat(),'name':(name or 'OpenMedia snapshot')[:120],'items':clean}
+    if len(json.dumps(payload))>2*1024*1024:raise ValueError('Share snapshot is too large (2 MB limit)')
+    token=secrets.token_urlsafe(12);now=time.time()
+    with db_conn() as con:con.execute('INSERT INTO shares VALUES(?,?,?,?)',(token,payload['name'],now,json.dumps(payload)))
+    return {'token':token,'name':payload['name'],'created':now,'count':len(clean),'url':f'/api/shares/{token}'}
+def list_shares():
+    with db_conn() as con:rows=[dict(r) for r in con.execute('SELECT token,name,created,payload FROM shares ORDER BY created DESC')]
+    return [{'token':r['token'],'name':r['name'],'created':r['created'],'count':len(json.loads(r['payload']).get('items') or [])} for r in rows]
+def get_share(token):
+    with db_conn() as con:row=con.execute('SELECT payload FROM shares WHERE token=?',(token,)).fetchone()
+    return json.loads(row['payload']) if row else None
+def delete_share(token):
+    with db_conn() as con:cur=con.execute('DELETE FROM shares WHERE token=?',(token,));return cur.rowcount>0
+def rotate_vault_key():
+    current=read_secrets();newkey=secrets.token_bytes(32);token=aead_encrypt(newkey,json.dumps(current).encode())
+    key_bak=DATA/'.vault-key.bak';vault_bak=DATA/'provider-secrets.json.bak';tmpkey=DATA/'.vault-key.tmp';tmpvault=DATA/'provider-secrets.json.tmp'
+    had_key=KEY.exists();had_vault=VAULT.exists()
+    try:
+        if had_key:shutil.copyfile(KEY,key_bak)
+        if had_vault:shutil.copyfile(VAULT,vault_bak)
+        tmpkey.write_bytes(newkey);os.replace(tmpkey,KEY)
+        tmpvault.write_text(token);os.replace(tmpvault,VAULT)
+        if read_secrets()!=current:raise RuntimeError('verification failed')
+        for p in (key_bak,vault_bak):
+            try:p.unlink()
+            except OSError:pass
+    except Exception:
+        try:
+            if had_key and key_bak.exists():os.replace(key_bak,KEY)
+            if had_vault and vault_bak.exists():os.replace(vault_bak,VAULT)
+        except OSError:pass
+        raise
+    return {'rotated':True,'format':'v2gcm' if AESGCM else 'v2hmac'}
+
 def sync_status():
     cfg=get_sync_config()
-    return {'configured':bool((cfg.get('url') or '').strip()),'url':cfg.get('url',''),'username':cfg.get('username',''),'remotePath':cfg.get('remotePath','openmedia-sync.enc'),'hasPassword':bool(secret('SYNC_PASSWORD')),'lastSyncAt':cfg.get('lastSyncAt',0),'lastDirection':cfg.get('lastDirection','')}
+    return {'configured':bool((cfg.get('url') or '').strip()),'url':cfg.get('url',''),'username':cfg.get('username',''),'remotePath':cfg.get('remotePath','openmedia-sync.enc'),'hasPassword':bool(secret('SYNC_PASSWORD')),'transport':cfg.get('transport','webdav'),'region':cfg.get('region','us-east-1'),'lastSyncAt':cfg.get('lastSyncAt',0),'lastDirection':cfg.get('lastDirection','')}
 
 class Handler(SimpleHTTPRequestHandler):
     def translate_path(self,path):
@@ -770,6 +881,17 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 data,hit=cached('embed-health',embed_health);return self.send_json({**data,'cacheHit':hit})
             except Exception:return self.send_json({'error':'Embed health check failed'},502)
+        if u.path=='/api/shares':return self.send_json({'shares':list_shares()})
+        if u.path.startswith('/api/shares/'):
+            payload=get_share(urllib.parse.unquote(u.path[len('/api/shares/'):]))
+            return self.send_json(payload) if payload else self.send_json({'error':'Share not found'},404)
+        if u.path=='/api/resolve':
+            rurl=(p.get('url') or [''])[0]
+            if not rurl:return self.send_json({'error':'URL is required'},400)
+            try:
+                data,hit=cached('resolve:'+rurl,lambda:ccc_resolve(rurl));return self.send_json({**data,'cacheHit':hit})
+            except ValueError as e:return self.send_json({'error':str(e)},404)
+            except (HTTPError,URLError,TimeoutError):return self.send_json({'error':'Resolve request failed'},502)
         if u.path.startswith('/api/downloads/files/'):return self.serve_download_file(urllib.parse.unquote(u.path[len('/api/downloads/files/'):]))
         return super().do_GET()
     def do_POST(self):
@@ -796,17 +918,25 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path=='/api/settings':
             if isinstance(data.get('SYNC_CONFIG'),str) and data['SYNC_CONFIG'].strip():
                 try:
-                    newcfg=json.loads(data['SYNC_CONFIG']);merged={**get_sync_config(),**{k:newcfg[k] for k in ('url','username','remotePath') if isinstance(newcfg,dict) and k in newcfg}};data={**data,'SYNC_CONFIG':json.dumps(merged)}
+                    newcfg=json.loads(data['SYNC_CONFIG']);merged={**get_sync_config(),**{k:newcfg[k] for k in ('url','username','remotePath','transport','accessKey','region') if isinstance(newcfg,dict) and k in newcfg}};data={**data,'SYNC_CONFIG':json.dumps(merged)}
                 except Exception:return self.send_json({'error':'Invalid sync configuration'},400)
             allowed={k:data.get(k,'') for k in ('YOUTUBE_API_KEY','VIMEO_ACCESS_TOKEN','DAILYMOTION_ACCESS_TOKEN','PEERTUBE_INSTANCE','SYNC_PASSWORD','SYNC_CONFIG')};write_secrets(allowed);return self.send_json({'saved':True,'health':provider_status()})
         if u.path in ('/api/sync/push','/api/sync/preview','/api/sync/apply'):
             try:
                 if u.path.endswith('/push'):return self.send_json(sync_push(str(data.get('passphrase','')),bool(data.get('force'))))
                 if u.path.endswith('/preview'):return self.send_json({'summary':sync_preview(str(data.get('passphrase','')))})
-                return self.send_json(sync_apply(str(data.get('passphrase',''))))
+                return self.send_json(sync_apply(str(data.get('passphrase','')),str(data.get('mode','replace'))))
             except SyncConflict as e:return self.send_json({'error':str(e),'remoteChanged':True},409)
             except ValueError as e:return self.send_json({'error':str(e)},400)
             except (HTTPError,URLError,TimeoutError) as e:return self.send_json({'error':f'Sync server unreachable ({type(e).__name__})'},502)
+        if u.path=='/api/shares':
+            try:return self.send_json(create_share(str(data.get('name','')),data.get('items')),201)
+            except ValueError as e:return self.send_json({'error':str(e)},400)
+        if u.path=='/api/shares/delete':
+            return self.send_json({'deleted':True}) if delete_share(str(data.get('token',''))) else self.send_json({'error':'Share not found'},404)
+        if u.path=='/api/vault/rotate':
+            try:return self.send_json(rotate_vault_key())
+            except Exception:return self.send_json({'error':'Vault rotation failed; previous vault restored'},500)
         if u.path=='/api/downloads':
             action=data.get('action','create')
             if action=='cancel':

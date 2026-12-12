@@ -21,7 +21,7 @@ class OpenMediaSmokeTests(unittest.TestCase):
             with urlopen(req,timeout=5) as r:r.read();return r.status
         except HTTPError as e:e.read();return e.code
     def test_health(self):
-        data=self.get('/api/health');self.assertEqual(data['version'],'3.4.0');self.assertTrue(data['cache']['persistent'])
+        data=self.get('/api/health');self.assertEqual(data['version'],'3.5.0');self.assertTrue(data['cache']['persistent'])
     def test_state_and_progress(self):
         item={'id':'Smoke:video:1','name':'Smoke item','type':'video','source':'Smoke','sourceUrl':'https://example.invalid','favorite':False,'library':'Tests'}
         self.post('/api/state',{'libraries':['Tests'],'items':[item]});self.post('/api/progress',{'id':item['id'],'position':12,'duration':60})
@@ -31,8 +31,8 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',payload);data=self.get('/api/state')
         self.assertEqual(data['queue'],['Smoke:video:1']);self.assertEqual(data['history'][0]['playedAt'],123);self.assertEqual(data['preferences']['repeatMode'],'all')
     def test_backup_diagnostics_and_restore(self):
-        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.4.0');self.assertIn('state',backup)
-        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.4.0');self.assertIn('databaseBytes',diagnostics)
+        backup=self.get('/api/backup');self.assertEqual(backup['version'],'3.5.0');self.assertIn('state',backup)
+        diagnostics=self.get('/api/diagnostics');self.assertEqual(diagnostics['version'],'3.5.0');self.assertIn('databaseBytes',diagnostics)
         restored=self.post('/api/restore',{'state':{'libraries':['Restored'],'items':[],'progress':{},'queue':[],'history':[],'preferences':{}}})
         self.assertTrue(restored['restored']);self.assertIn('Restored',restored['state']['libraries'])
     def test_authoritative_deletion_and_maintenance(self):
@@ -57,7 +57,7 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/state',{'items':[item],'libraries':[],'preferences':prefs,'replaceItems':True,'replaceLibraries':True})
         state=self.get('/api/state');self.assertEqual(state['preferences']['bookmarks'][0]['position'],33.5);self.assertEqual(state['preferences']['lastSession']['itemId'],'Recover:video:1')
     def test_provider_catalog(self):
-        data=self.get('/api/providers');self.assertEqual(data['version'],'3.4.0')
+        data=self.get('/api/providers');self.assertEqual(data['version'],'3.5.0')
         ids=[p['id'] for p in data['providers']]
         for expected in ('youtube','vimeo','dailymotion','peertube','soundcloud','twitch','tiktok','reddit','bilibili','rumble','odysee','archive','ccc','kick','niconico','piped'):
             self.assertIn(expected,ids)
@@ -105,9 +105,18 @@ class OpenMediaSmokeTests(unittest.TestCase):
         self.post('/api/settings',{'SYNC_CONFIG':json.dumps({'url':'http://127.0.0.1:59999/openmedia-sync.enc','username':'u','remotePath':'openmedia-sync.enc'}),'SYNC_PASSWORD':'dav-pass'})
         data=self.get('/api/sync/status');self.assertTrue(data['configured']);self.assertTrue(data['hasPassword']);self.assertNotIn('dav-pass',json.dumps(data))
         self.assertEqual(self.raw_status('/api/sync/push','POST',body,{'Content-Type':'application/json'}),502)
+    def test_shares_and_vault_rotation(self):
+        made=self.post('/api/shares',{'name':'Test share','items':[{'id':'S:1','name':'Shared','source':'Test'},{'id':'S:2','name':'Blob','url':'blob:http://x'}]})
+        self.assertEqual(made['count'],1)
+        data=self.get('/api/shares/'+made['token']);self.assertEqual(data['items'][0]['id'],'S:1')
+        listed=self.get('/api/shares');self.assertIn(made['token'],[s['token'] for s in listed['shares']])
+        deleted=self.post('/api/shares/delete',{'token':made['token']});self.assertTrue(deleted['deleted'])
+        self.assertEqual(self.raw_status('/api/shares/'+made['token']),404)
+        rotated=self.post('/api/vault/rotate',{});self.assertTrue(rotated['rotated'])
+        self.assertEqual(self.raw_status('/api/resolve'),400)
     def test_version_consistency(self):
-        self.assertIn('v3.4.0',(ROOT/'sw.js').read_text(encoding='utf-8'))
-        manifest=json.loads((ROOT/'manifest.webmanifest').read_text(encoding='utf-8'));self.assertEqual(manifest['version'],'3.4.0');self.assertTrue(manifest['icons'])
-        self.assertIn('3.4',(ROOT/'index.html').read_text(encoding='utf-8'))
+        self.assertIn('v3.5.0',(ROOT/'sw.js').read_text(encoding='utf-8'))
+        manifest=json.loads((ROOT/'manifest.webmanifest').read_text(encoding='utf-8'));self.assertEqual(manifest['version'],'3.5.0');self.assertTrue(manifest['icons'])
+        self.assertIn('3.5',(ROOT/'index.html').read_text(encoding='utf-8'))
 
 if __name__=='__main__':unittest.main()

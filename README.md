@@ -1,8 +1,18 @@
-# OpenMedia Lite v3.4.0 — Intelligence
+# OpenMedia Lite v3.5.0 — Complete the connections
 
-The 3.4 milestone adds **on-device intelligence** — text-aware recommendations, cross-provider duplicate detection, tag suggestions, and a weekly digest. Everything is computed locally from your own library; nothing is sent anywhere. It builds on 3.3’s encrypted WebDAV sync + vault v2, 3.2’s offline saves, and 3.1’s feeds/hardening, all retained below.
+The 3.5 milestone closes the remaining roadmap residuals: **S3-compatible sync transport** (SigV4), **merge-based sync apply**, **share snapshots**, **vault key rotation**, **pasted media.ccc.de link resolving** to direct playback, and **Reddit/X widget embeds** replacing the old blocked/thrird-party iframe hacks. Intelligence (3.4), encrypted WebDAV sync + vault v2 (3.3), offline saves (3.2), and feeds/hardening (3.1) are all retained.
 
-## Added in 3.4
+## Added in 3.5
+
+- **S3 sync transport** — the Sync & share dialog gains a WebDAV/S3 switch: full object URL + access key + region + secret (vault-stored), signed with AWS SigV4 from the stdlib (host, `x-amz-date`, `x-amz-content-sha256`). Same encrypted blob, conflict guard, and preview flow as WebDAV.
+- **Merge sync apply** — after Pull preview, “Merge with remote” unions items by id (remote wins duplicates), libraries, queue, history (latest per item), progress (newest `updated`), subscriptions (by URL), playlists (by name, items unioned), reminders/bookmarks (by id) — still backed by a pre-sync backup file.
+- **Share snapshots** — sidebar 🔗 Share snapshot creates a read-only link (`/api/shares/<token>`) for all/favorite/Watch Later/queued scope, copyable or downloadable as JSON importable by another OpenMedia; revoke any link from the same dialog. Served by this device only (loopback) — download the JSON to send it elsewhere. Local-file `blob:` URLs are excluded.
+- **Vault key rotation** — API settings → “Rotate vault key” re-encrypts all secrets under a fresh key with backup-and-restore-on-failure semantics.
+- **media.ccc.de paste-to-play** — pasted `media.ccc.de/v/<slug>` links now resolve through `/api/resolve` (frab API slug match) to the direct MP4 recording, instead of the frame-blocked event page. Live-verified against the real API.
+- **Reddit/X official widget embeds** — Reddit posts and X posts now render via the providers’ official embed widgets (srcdoc + `embed.reddit.com` / `platform.twitter.com` scripts, allowlisted in CSP), replacing the frame-blocked Reddit page iframe and the third-party Twitframe intermediary. (Widget rendering needs a browser to confirm visually; parsing is unit-tested in Node.)
+- Tests: 50 — merge semantics, SigV4 signing shape/determinism, share lifecycle, rotation preservation, and Node-executed `parseWeb` coverage for 11 URL shapes.
+
+## Retained from 3.4
 
 - **Text-aware “Because you watched”** — the existing tag/source/rating heuristic now also scores title/description token overlap with your recent seeds (stopword-filtered), so recommendations follow topics, not just providers.
 - **Cross-provider dedupe** — Library maintenance now also groups likely mirrors of the same video across providers (normalized title + durations within 3 seconds), in addition to exact-URL duplicates.
@@ -44,7 +54,7 @@ The 3.4 milestone adds **on-device intelligence** — text-aware recommendations
 
 ## Roadmap (see docs/ROADMAP.md)
 
-- **3.3 residuals**: S3 target (SigV4), share-link snapshots, collaborative playlists, OAuth device flows with user-supplied client IDs — WebDAV sync + AEAD vault (the prerequisites) shipped in 3.3.0
+- **3.3 residuals**: collaborative playlists, OAuth device flows with user-supplied client IDs — S3 transport, share snapshots, merge apply, and vault rotation shipped in 3.5.0
 - **4.0 Platform**: packaged desktop builds with signing/auto-update, modularized frontend, instance auto-discovery, DB migrations/pagination, TF-IDF/embeddings-based reco v3, merge-based sync conflicts
 
 ## Run and test

@@ -114,5 +114,57 @@ class SyncCryptoTests(unittest.TestCase):
                          'https://dav.example.com/openmedia-sync.enc')
 
 
+class MergeStateTests(unittest.TestCase):
+    def test_union_remote_wins(self):
+        local = {'items': [{'id': '1', 'name': 'local1'}, {'id': '2', 'name': 'local2'}], 'libraries': ['A', 'B'],
+                 'progress': {'1': {'position': 9, 'duration': 10, 'updated': 2}}, 'queue': ['2'], 'history': [{'id': '2', 'playedAt': 5}],
+                 'preferences': {'subscriptions': [{'url': 'https://x', 'name': 'old'}], 'playlists': [{'id': 'p', 'name': 'PL', 'items': ['1']}]}}
+        remote = {'items': [{'id': '1', 'name': 'remote1'}, {'id': '3', 'name': 'remote3'}], 'libraries': ['B', 'C'],
+                  'progress': {'1': {'position': 1, 'duration': 10, 'updated': 1}}, 'queue': ['3'], 'history': [{'id': '2', 'playedAt': 9}],
+                  'preferences': {'subscriptions': [{'url': 'https://x', 'name': 'new'}, {'url': 'https://y', 'name': 'why'}], 'playlists': [{'id': 'p2', 'name': 'PL', 'items': ['3']}]}}
+        m = server.merge_state(local, remote)
+        names = {i['id']: i['name'] for i in m['items']}
+        self.assertEqual(names, {'1': 'remote1', '2': 'local2', '3': 'remote3'})
+        self.assertEqual(m['libraries'], ['B', 'C', 'A'])
+        self.assertEqual(m['progress']['1']['position'], 9)  # newer local progress kept
+        self.assertEqual(m['queue'], ['3', '2'])
+        self.assertEqual(m['history'][0]['playedAt'], 9)
+        subs = {s['url']: s['name'] for s in m['preferences']['subscriptions']}
+        self.assertEqual(subs, {'https://x': 'new', 'https://y': 'why'})
+        self.assertEqual(m['preferences']['playlists'][0]['items'], ['1', '3'])
+
+
+class S3AuthTests(unittest.TestCase):
+    def test_deterministic_sigv4_shape(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        a = server.s3_auth_headers('PUT', 'https://bucket.s3.example.com/key.enc', 'AKIDEXAMPLE', 'secretkey', 'eu-west-1', b'data', now)
+        b = server.s3_auth_headers('PUT', 'https://bucket.s3.example.com/key.enc', 'AKIDEXAMPLE', 'secretkey', 'eu-west-1', b'data', now)
+        self.assertEqual(a, b)
+        self.assertTrue(a['Authorization'].startswith('AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/eu-west-1/s3/aws4_request'), a['Authorization'])
+        self.assertIn('SignedHeaders=host;x-amz-content-sha256;x-amz-date', a['Authorization'])
+        other = server.s3_auth_headers('PUT', 'https://bucket.s3.example.com/key.enc', 'AKIDEXAMPLE', 'secretkey', 'eu-west-1', b'other', now)
+        self.assertNotEqual(a['Authorization'], other['Authorization'])
+
+
+class SharesAndRotateTests(unittest.TestCase):
+    def test_share_lifecycle_cleans_blob_items(self):
+        made = server.create_share('My share', [{'id': 'S:1', 'name': 'One'}, {'id': 'S:2', 'name': 'Blob', 'url': 'blob:http://x'}, {'bad': 1}])
+        self.assertEqual(made['count'], 1)
+        payload = server.get_share(made['token'])
+        self.assertEqual(payload['items'][0]['id'], 'S:1')
+        self.assertIn(made['token'], [s['token'] for s in server.list_shares()])
+        self.assertTrue(server.delete_share(made['token']))
+        self.assertIsNone(server.get_share(made['token']))
+
+    def test_rotate_preserves_secrets(self):
+        server.write_secrets({'ROTATE_TEST_KEY': 'keep-me'})
+        before = server.KEY.read_bytes()
+        result = server.rotate_vault_key()
+        self.assertTrue(result['rotated'])
+        self.assertNotEqual(server.KEY.read_bytes(), before)
+        self.assertEqual(server.read_secrets().get('ROTATE_TEST_KEY'), 'keep-me')
+
+
 if __name__ == '__main__':
     unittest.main()
